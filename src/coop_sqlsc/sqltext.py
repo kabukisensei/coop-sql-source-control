@@ -97,6 +97,19 @@ def normalize(text: str) -> str:
     return body + "\n"
 
 
+def fold_line_endings(text: str) -> str:
+    """CR LF and a lone CR as LF outside string literals and quoted names; nothing else
+    changes. A literal's characters are its value and stay as they are."""
+    parts: list[tuple[bool, str]] = []
+    for kind, piece in runs(text):
+        keep = _protected(kind)
+        if parts and not keep and not parts[-1][0]:
+            parts[-1] = (False, parts[-1][1] + piece)  # a comment's CR and the LF after it are one line end
+        else:
+            parts.append((keep, piece))
+    return "".join(piece if keep else piece.replace("\r\n", "\n").replace("\r", "\n") for keep, piece in parts)
+
+
 def same_line_endings(text: str) -> str:
     """CR LF and CR as LF everywhere, inside literals too: for comparing only. Git's
     `text` attribute stores a literal's line breaks as LF and checks them out in the

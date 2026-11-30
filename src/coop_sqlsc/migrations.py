@@ -198,12 +198,17 @@ def record_sql(migration: Migration, who: str, commit: str | None) -> str:
 def statements(migration: Migration) -> list[str]:
     """The script's batches, without the `-- sqlsc:` marker line. Only the header
     line is taken out: a marker-shaped line in the body, or inside a literal, is
-    the script's own text and stays as written (#92)."""
-    header = _header(migration.text)
+    the script's own text and stays as written (#92).
+
+    Line endings outside literals are read as LF first: a script read from Git as
+    stored keeps its CR LF (the working-tree read folds it), and both must give the
+    same batches. A literal's line breaks are its value and are kept."""
+    text = sqltext.fold_line_endings(migration.text)
+    header = _header(text)
     if header is None:
-        return batches(migration.text)
+        return batches(text)
     _, start, end = header
-    return batches(migration.text[:start] + migration.text[end:])
+    return batches(text[:start] + text[end:])
 
 
 class MigrationExists(Exception):

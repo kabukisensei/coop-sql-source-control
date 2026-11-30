@@ -58,6 +58,10 @@ def test_a_go_inside_a_crlf_literal_or_comment_is_kept():
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
     """A Git repo with a CRLF migration committed BEFORE sqlsc init, linked to a fake, empty database."""
+    return _committed_before_init(tmp_path, monkeypatch, {"20261130120000_crlf.sql": CRLF, "20261130120001_lf.sql": LF})
+
+
+def _committed_before_init(tmp_path: Path, monkeypatch, scripts: dict[str, bytes]):
     conn = Recorder()
     monkeypatch.setattr(cli_mod, "open_connection", lambda target: conn)
     monkeypatch.setattr(cli_mod, "read_database", lambda c, t: CatalogResult({}, []))
@@ -68,12 +72,12 @@ def repo(tmp_path, monkeypatch):
     git(tmp_path, "config", "core.autocrlf", "false")
     folder = tmp_path / "database" / mig.FOLDER
     folder.mkdir(parents=True)
-    (folder / "20261130120000_crlf.sql").write_bytes(CRLF)
-    (folder / "20261130120001_lf.sql").write_bytes(LF)
+    for name, body in scripts.items():
+        (folder / name).write_bytes(body)
     git(tmp_path, "add", "-A")
     git(tmp_path, "commit", "-qm", "migrations from before sqlsc")
     shown = subprocess.run(
-        ["git", "show", f"HEAD:database/{mig.FOLDER}/20261130120000_crlf.sql"],
+        ["git", "show", f"HEAD:database/{mig.FOLDER}/{next(iter(scripts))}"],
         cwd=tmp_path,
         capture_output=True,
         check=True,
@@ -125,3 +129,42 @@ def test_deploy_plans_a_committed_crlf_migration_like_get_latest(repo):
         assert "SELECT 1;" in statements and "SELECT 2;" in statements
         assert not any("GO" in s for s in statements), statements
     assert not any("SELECT 1;" in sql or "INSERT" in sql.upper() for sql in conn.ran)  # a dry run applies nothing
+
+
+# --- a multi-line CRLF migration (the fix round after #104) -----------------------------------
+
+MULTILINE = (
+    b"-- sqlsc: after\r\n"
+    b"UPDATE dbo.T\r\n"
+    b"SET X = 1 -- why\r\n"
+    b"WHERE Y = 2;\r\n"
+    b"GO\r\n"
+    b"/* two\r\nlines */\r\n"
+    b"SELECT 3;\r\n"
+    b"GO\r\n"
+)
+
+
+def test_a_multiline_crlf_migration_from_git_plans_and_writes_like_get_latest(tmp_path, monkeypatch):
+    root, _, before_init = _committed_before_init(tmp_path, monkeypatch, {"20261130120002_multi.sql": MULTILINE})
+    out = root / "release.sql"
+    deploy = run(root, "--json", "deploy", "--ref", before_init, "--dry-run", "--output", str(out))
+    assert deploy.exit_code == 0, deploy.output
+    latest = run(root, "--json", "get-latest", "--dry-run")
+    assert latest.exit_code == 0, latest.output
+    planned = _migration_statements(json.loads(deploy.output))
+    from_latest = _migration_statements(json.loads(latest.output))
+    key = f"{mig.FOLDER}/20261130120002_multi.sql"
+    assert set(planned) == set(from_latest) == {key}
+    assert planned[key][:-1] == from_latest[key][:-1]
+    assert "UPDATE dbo.T\nSET X = 1 -- why\nWHERE Y = 2;" in planned[key]
+    assert "/* two\nlines */\r\nSELECT 3;" not in planned[key]
+    assert "/* two\nlines */\nSELECT 3;" in planned[key]
+    # The release script carries no carriage return of the migration's own: written
+    # on Windows it would otherwise come out as CR CR LF.
+    assert b"\r" not in out.read_bytes()
+
+
+def test_migration_line_endings_fold_outside_literals_only():
+    text = "-- sqlsc: after\r\nSELECT 'a\r\nb', [c\rd]\r\nFROM T;\r\nGO\rSELECT 2;\rGO\r"
+    assert mig.statements(mig.parse("20261130120003_x", text)) == ["SELECT 'a\r\nb', [c\rd]\nFROM T;", "SELECT 2;"]
