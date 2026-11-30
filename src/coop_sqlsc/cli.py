@@ -860,7 +860,9 @@ def run_update(
         ]
     script_text = plan.script(state.target, header, closing)
     if output is not None:
-        output.write_text(script_text, encoding="utf-8")
+        # LF as built: Windows' newline translation would turn a CR LF kept inside a
+        # migration's literal into CR CR LF.
+        output.write_text(script_text, encoding="utf-8", newline="\n")
 
     remaining: list[Change] = []
     if not only_script and plan.runnable and not (result and result.failed):

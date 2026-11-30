@@ -58,6 +58,10 @@ def test_a_go_inside_a_crlf_literal_or_comment_is_kept():
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
     """A Git repo with a CRLF migration committed BEFORE sqlsc init, linked to a fake, empty database."""
+    return _committed_before_init(tmp_path, monkeypatch, {"20261130120000_crlf.sql": CRLF, "20261130120001_lf.sql": LF})
+
+
+def _committed_before_init(tmp_path: Path, monkeypatch, scripts: dict[str, bytes]):
     conn = Recorder()
     monkeypatch.setattr(cli_mod, "open_connection", lambda target: conn)
     monkeypatch.setattr(cli_mod, "read_database", lambda c, t: CatalogResult({}, []))
@@ -68,12 +72,12 @@ def repo(tmp_path, monkeypatch):
     git(tmp_path, "config", "core.autocrlf", "false")
     folder = tmp_path / "database" / mig.FOLDER
     folder.mkdir(parents=True)
-    (folder / "20261130120000_crlf.sql").write_bytes(CRLF)
-    (folder / "20261130120001_lf.sql").write_bytes(LF)
+    for name, body in scripts.items():
+        (folder / name).write_bytes(body)
     git(tmp_path, "add", "-A")
     git(tmp_path, "commit", "-qm", "migrations from before sqlsc")
     shown = subprocess.run(
-        ["git", "show", f"HEAD:database/{mig.FOLDER}/20261130120000_crlf.sql"],
+        ["git", "show", f"HEAD:database/{mig.FOLDER}/{next(iter(scripts))}"],
         cwd=tmp_path,
         capture_output=True,
         check=True,
@@ -91,7 +95,7 @@ def repo(tmp_path, monkeypatch):
 
 
 def _migration_statements(payload: dict) -> dict[str, list[str]]:
-    return {step["object"]: step["statements"] for step in payload["steps"] if step["action"] == "migration"}
+    return {step["object"]: step["statements"] for step in payload["steps"] if step["action"] == "migrate"}
 
 
 def test_read_tree_keeps_the_blob_as_stored_and_the_migration_still_splits(repo):
@@ -110,8 +114,80 @@ def test_deploy_plans_a_committed_crlf_migration_like_get_latest(repo):
     latest = run(root, "--json", "get-latest", "--dry-run")
     assert latest.exit_code == 0, latest.output
     planned = _migration_statements(json.loads(deploy.output))
-    assert planned == _migration_statements(json.loads(latest.output))
-    for statements in planned.values():
+    from_latest = _migration_statements(json.loads(latest.output))
+    # The exact keys: an empty plan on both sides must not pass.
+    assert (
+        set(planned)
+        == set(from_latest)
+        == {f"{mig.FOLDER}/20261130120000_crlf.sql", f"{mig.FOLDER}/20261130120001_lf.sql"}
+    )
+    for key, statements in planned.items():
+        # The same batches; only the record row differs: deploy notes the commit it ran, get-latest none.
+        assert statements[:-1] == from_latest[key][:-1]
+        assert statements[-1].endswith(f"'{before_init}')"), statements[-1]
+        assert from_latest[key][-1].endswith(", NULL)"), from_latest[key][-1]
         assert "SELECT 1;" in statements and "SELECT 2;" in statements
         assert not any("GO" in s for s in statements), statements
     assert not any("SELECT 1;" in sql or "INSERT" in sql.upper() for sql in conn.ran)  # a dry run applies nothing
+
+
+# --- a multi-line CRLF migration (the fix round after #104) -----------------------------------
+
+MULTILINE = (
+    b"-- sqlsc: after\r\n"
+    b"UPDATE dbo.T\r\n"
+    b"SET X = 1 -- why\r\n"
+    b"WHERE Y = 2;\r\n"
+    b"GO\r\n"
+    b"/* two\r\nlines */\r\n"
+    b"SELECT 3;\r\n"
+    b"GO\r\n"
+)
+
+
+def test_a_multiline_crlf_migration_from_git_plans_and_writes_like_get_latest(tmp_path, monkeypatch):
+    root, _, before_init = _committed_before_init(tmp_path, monkeypatch, {"20261130120002_multi.sql": MULTILINE})
+    out = root / "release.sql"
+    deploy = run(root, "--json", "deploy", "--ref", before_init, "--dry-run", "--output", str(out))
+    assert deploy.exit_code == 0, deploy.output
+    latest = run(root, "--json", "get-latest", "--dry-run")
+    assert latest.exit_code == 0, latest.output
+    planned = _migration_statements(json.loads(deploy.output))
+    from_latest = _migration_statements(json.loads(latest.output))
+    key = f"{mig.FOLDER}/20261130120002_multi.sql"
+    assert set(planned) == set(from_latest) == {key}
+    assert planned[key][:-1] == from_latest[key][:-1]
+    assert "UPDATE dbo.T\nSET X = 1 -- why\nWHERE Y = 2;" in planned[key]
+    assert "/* two\nlines */\r\nSELECT 3;" not in planned[key]
+    assert "/* two\nlines */\nSELECT 3;" in planned[key]
+    # The release script carries no carriage return of the migration's own: written
+    # on Windows it would otherwise come out as CR CR LF.
+    assert b"\r" not in out.read_bytes()
+
+
+def test_migration_line_endings_fold_outside_literals_only():
+    text = "-- sqlsc: after\r\nSELECT 'a\r\nb', [c\rd]\r\nFROM T;\r\nGO\rSELECT 2;\rGO\r"
+    assert mig.statements(mig.parse("20261130120003_x", text)) == ["SELECT 'a\r\nb', [c\rd]\nFROM T;", "SELECT 2;"]
+
+
+def test_the_release_script_file_keeps_lf_on_windows(tmp_path, monkeypatch):
+    """--output is written with LF line endings, so a CR LF inside a migration's
+    literal is not turned into CR CR LF by Windows' newline translation. Linux does not
+    translate, so the Windows text-mode write is stood in for here: LF becomes CR LF
+    unless the caller asks for `newline="\\n"`."""
+    real = Path.write_text
+
+    def windows_write_text(self, data, encoding=None, errors=None, newline=None):
+        if newline is None:
+            data = data.replace("\n", "\r\n")
+        return real(self, data, encoding=encoding, errors=errors, newline=newline)
+
+    literal = b"-- sqlsc: after\r\nINSERT dbo.T VALUES ('a\r\nb');\r\nGO\r\n"
+    root, _, before_init = _committed_before_init(tmp_path, monkeypatch, {"20261130120004_lit.sql": literal})
+    monkeypatch.setattr(Path, "write_text", windows_write_text)
+    out = root / "release.sql"
+    deploy = run(root, "deploy", "--ref", before_init, "--dry-run", "--output", str(out))
+    assert deploy.exit_code == 0, deploy.output
+    written = out.read_bytes()
+    assert b"VALUES ('a\r\nb');\n" in written
+    assert b"\r\r\n" not in written
