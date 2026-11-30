@@ -91,7 +91,7 @@ def repo(tmp_path, monkeypatch):
 
 
 def _migration_statements(payload: dict) -> dict[str, list[str]]:
-    return {step["object"]: step["statements"] for step in payload["steps"] if step["action"] == "migration"}
+    return {step["object"]: step["statements"] for step in payload["steps"] if step["action"] == "migrate"}
 
 
 def test_read_tree_keeps_the_blob_as_stored_and_the_migration_still_splits(repo):
@@ -110,8 +110,18 @@ def test_deploy_plans_a_committed_crlf_migration_like_get_latest(repo):
     latest = run(root, "--json", "get-latest", "--dry-run")
     assert latest.exit_code == 0, latest.output
     planned = _migration_statements(json.loads(deploy.output))
-    assert planned == _migration_statements(json.loads(latest.output))
-    for statements in planned.values():
+    from_latest = _migration_statements(json.loads(latest.output))
+    # The exact keys: an empty plan on both sides must not pass.
+    assert (
+        set(planned)
+        == set(from_latest)
+        == {f"{mig.FOLDER}/20261130120000_crlf.sql", f"{mig.FOLDER}/20261130120001_lf.sql"}
+    )
+    for key, statements in planned.items():
+        # The same batches; only the record row differs: deploy notes the commit it ran, get-latest none.
+        assert statements[:-1] == from_latest[key][:-1]
+        assert statements[-1].endswith(f"'{before_init}')"), statements[-1]
+        assert from_latest[key][-1].endswith(", NULL)"), from_latest[key][-1]
         assert "SELECT 1;" in statements and "SELECT 2;" in statements
         assert not any("GO" in s for s in statements), statements
     assert not any("SELECT 1;" in sql or "INSERT" in sql.upper() for sql in conn.ran)  # a dry run applies nothing
