@@ -168,3 +168,26 @@ def test_a_multiline_crlf_migration_from_git_plans_and_writes_like_get_latest(tm
 def test_migration_line_endings_fold_outside_literals_only():
     text = "-- sqlsc: after\r\nSELECT 'a\r\nb', [c\rd]\r\nFROM T;\r\nGO\rSELECT 2;\rGO\r"
     assert mig.statements(mig.parse("20261130120003_x", text)) == ["SELECT 'a\r\nb', [c\rd]\nFROM T;", "SELECT 2;"]
+
+
+def test_the_release_script_file_keeps_lf_on_windows(tmp_path, monkeypatch):
+    """--output is written with LF line endings, so a CR LF inside a migration's
+    literal is not turned into CR CR LF by Windows' newline translation. Linux does not
+    translate, so the Windows text-mode write is stood in for here: LF becomes CR LF
+    unless the caller asks for `newline="\\n"`."""
+    real = Path.write_text
+
+    def windows_write_text(self, data, encoding=None, errors=None, newline=None):
+        if newline is None:
+            data = data.replace("\n", "\r\n")
+        return real(self, data, encoding=encoding, errors=errors, newline=newline)
+
+    literal = b"-- sqlsc: after\r\nINSERT dbo.T VALUES ('a\r\nb');\r\nGO\r\n"
+    root, _, before_init = _committed_before_init(tmp_path, monkeypatch, {"20261130120004_lit.sql": literal})
+    monkeypatch.setattr(Path, "write_text", windows_write_text)
+    out = root / "release.sql"
+    deploy = run(root, "deploy", "--ref", before_init, "--dry-run", "--output", str(out))
+    assert deploy.exit_code == 0, deploy.output
+    written = out.read_bytes()
+    assert b"VALUES ('a\r\nb');\n" in written
+    assert b"\r\r\n" not in written
