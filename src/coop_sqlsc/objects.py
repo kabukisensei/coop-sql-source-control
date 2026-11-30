@@ -69,8 +69,12 @@ def normalize(text: str) -> str:
 
 
 # sqlcmd's batch separator: `GO`, `GO 3`, `GO;`, with a line comment allowed after it.
-# The same expression as coop-schema-compare's, so both tools cut a file alike.
-_GO = re.compile(r"^[ \t]*GO(?:[ \t]+\d+)?[ \t]*;?[ \t]*(?:--[^\n]*)?$", re.IGNORECASE | re.MULTILINE)
+# The same expression as coop-schema-compare's, so both tools cut a file alike. A
+# CRLF line ends in `\r` before the `\n` that `$` looks for: a file read from Git as
+# stored keeps its carriage returns (the working-tree read folds them), so a bare
+# `GO\r` is a separator too (#103). The optional `\r` is part of the match and so
+# comes out with the GO line; literal text is never touched (sqltext.runs masks it).
+_GO = re.compile(r"^[ \t]*GO(?:[ \t]+\d+)?[ \t]*;?[ \t]*(?:--[^\n]*)?\r?$", re.IGNORECASE | re.MULTILINE)
 
 
 def batches(text: str) -> list[str]:
