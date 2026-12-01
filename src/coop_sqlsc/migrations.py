@@ -31,6 +31,7 @@ from typing import Any
 
 from . import sqltext
 from .objects import ObjectKey, batches
+from .sqlfile import SqlEncodingError, decode_sql
 
 FOLDER = "Migrations"
 BEFORE, AFTER = "before", "after"
@@ -146,7 +147,18 @@ def read_folder(root: Path) -> list[Migration]:
     base = root / FOLDER
     if not base.is_dir():
         return []
-    files = {f"{FOLDER}/{p.name}": p.read_text(encoding="utf-8-sig") for p in base.iterdir() if p.is_file()}
+    files: dict[str, str] = {}
+    bad: list[str] = []
+    for path in base.iterdir():
+        if not path.is_file():
+            continue
+        rel = f"{FOLDER}/{path.name}"
+        try:
+            files[rel] = decode_sql(path.read_bytes())
+        except UnicodeDecodeError:
+            bad.append(rel)
+    if bad:
+        raise SqlEncodingError(bad)
     return from_files(files)
 
 

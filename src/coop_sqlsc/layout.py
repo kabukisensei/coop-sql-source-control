@@ -43,6 +43,7 @@ from pathlib import Path, PurePosixPath
 
 from . import sqltext
 from .objects import OBJECT_TYPES, TYPE_LABELS, ObjectKey, batch_pieces, batches, normalize
+from .sqlfile import SqlEncodingError, decode_sql, read_sql
 from .tablefile import extended_property, is_sqlsc_shape
 
 TYPE_LAYOUT, SCHEMA_LAYOUT = "type", "schema"
@@ -362,9 +363,16 @@ def read_folder(root: Path) -> tuple[dict[ObjectKey, str], list[str]]:
     ignored, not reported: the folder may hold more than objects.
     """
     files: dict[str, str] = {}
+    bad: list[str] = []
     for rel in sql_files(root):
-        if _object_folders(rel):
-            files[rel] = (root / rel).read_text(encoding="utf-8-sig")
+        if not _object_folders(rel):
+            continue
+        try:
+            files[rel] = decode_sql((root / rel).read_bytes())
+        except UnicodeDecodeError:
+            bad.append(rel)
+    if bad:
+        raise SqlEncodingError(bad)
     return objects_from_files(files)
 
 
@@ -467,7 +475,7 @@ def write_object(root: Path, key: ObjectKey, script: str) -> Path:
         return _write_into_table_file(root, key, {}, table_text=normalize(script))
     path = root / relative_path(key)
     if key.type == "table":
-        kept = _kept_pieces(normalize(path.read_text(encoding="utf-8-sig"))) if path.is_file() else ""
+        kept = _kept_pieces(normalize(read_sql(path, relative_path(key)))) if path.is_file() else ""
         if kept:
             script = normalize(script.rstrip("\n") + "\n" + kept)
         script = table_file_text(normalize(script))
@@ -511,7 +519,7 @@ def _write_into_table_file(
     path = root / relative_path(table)
     raw_own, raw_triggers = "", {}
     if path.is_file():
-        current = normalize(path.read_text(encoding="utf-8-sig"))
+        current = normalize(read_sql(path, relative_path(table)))
         split_table_file(table, current)  # learns where each trigger in it lives
         raw_own, raw_triggers = _split_raw(table, current)
     if table_text is not None:
@@ -549,7 +557,7 @@ def delete_object(root: Path, key: ObjectKey) -> Path:
         if key in _trigger_homes and path.is_file():
             # Take the trigger's batch out of its table's file; the file goes when nothing is left.
             table = _trigger_homes[key]
-            table_text, triggers = _split_raw(table, normalize(path.read_text(encoding="utf-8-sig")))
+            table_text, triggers = _split_raw(table, normalize(read_sql(path, relative_path(table))))
             if key in triggers:
                 triggers.pop(key)
                 if table_text.strip() or triggers:

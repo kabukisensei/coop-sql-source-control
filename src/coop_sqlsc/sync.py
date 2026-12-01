@@ -22,6 +22,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from .atomic import atomic_write_text
 from .layout import _decode, _encode, key_for_path
 from .objects import ObjectKey
 
@@ -106,7 +107,9 @@ class SyncRecord:
             "format": FORMAT,
             "objects": {_record_key(k): v for k, v in sorted(self.hashes.items(), key=lambda kv: kv[0].sort_key)},
         }
-        self.path.write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
+        # A crash mid-write must not leave an empty record: load treats that as
+        # "never synced", and the next commit would put a deleted file back.
+        atomic_write_text(self.path, json.dumps(payload, indent=1) + "\n")
         self.dirty = False
 
     def __contains__(self, key: ObjectKey) -> bool:

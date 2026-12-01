@@ -11,6 +11,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from .sqlfile import SqlEncodingError, decode_sql
+
 # Every path sqlsc hands git is a file name, never a pattern: a name holding `*`, `?`
 # or `[...]` (all legal in a SQL object's name) must not match other files, or a
 # commit of the files a command chose could take in one it held back.
@@ -193,6 +195,7 @@ def read_tree(root: Path, commit: str, folder: Path) -> dict[str, str]:
     if done.returncode != 0:
         raise GitError(f"git cat-file failed: {done.stderr.decode('utf-8', 'replace').strip()}")
     files: dict[str, str] = {}
+    bad: list[str] = []
     out, pos = done.stdout, 0
     for name in names:
         end = out.index(b"\n", pos)
@@ -203,8 +206,13 @@ def read_tree(root: Path, commit: str, folder: Path) -> dict[str, str]:
             # (a DROP with --allow-drops): stop instead of reading on.
             raise GitError(f"git could not read {name} in {commit[:12]} ({' '.join(header) or 'no answer'}).")
         size = int(header[2])
-        files[name[len(prefix) :]] = out[pos : pos + size].decode("utf-8-sig", "replace")
+        try:
+            files[name[len(prefix) :]] = decode_sql(out[pos : pos + size])
+        except UnicodeDecodeError:
+            bad.append(name)
         pos += size + 1
+    if bad:
+        raise SqlEncodingError(bad)
     return files
 
 
@@ -226,6 +234,22 @@ def _git_quiet(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            check=False,
+            env=env,
+        )
+    except FileNotFoundError as exc:
+        raise GitError("git is not installed or not on PATH.") from exc
+
+
+def _git_bytes(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """Like _git_quiet, but the raw stdout. A blob is not a git message: decoding it
+    as text here would fold line endings and replace bytes that are not UTF-8."""
+    env = {**_NO_PROMPT, **os.environ}
+    try:
+        return subprocess.run(
+            ["git", "-c", "credential.interactive=never", *args],
+            cwd=cwd,
+            capture_output=True,
             check=False,
             env=env,
         )
@@ -400,8 +424,13 @@ def pull_fast_forward(root: Path, upstream: str) -> tuple[int, list[str]]:
 
 def head_text(root: Path, rel: str) -> str | None:
     """A file's text at HEAD (rel is relative to the repo root), or None when HEAD has no such file."""
-    done = _git_quiet(root, "show", f"HEAD:{rel}")
-    return done.stdout if done.returncode == 0 else None
+    done = _git_bytes(root, "show", f"HEAD:{rel}")
+    if done.returncode != 0:
+        return None
+    try:
+        return decode_sql(done.stdout)
+    except UnicodeDecodeError as exc:
+        raise SqlEncodingError([rel]) from exc
 
 
 def has_conflict_markers(text: str) -> bool:

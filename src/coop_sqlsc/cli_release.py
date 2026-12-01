@@ -38,6 +38,7 @@ from .connect import ConnectError, open_connection
 from .deploy import Plan
 from .layout import delete_object, read_folder, write_object
 from .objects import ObjectKey
+from .sqlfile import SqlEncodingError
 
 # --- static data ---------------------------------------------------------------------------
 
@@ -154,7 +155,11 @@ def dependencies(opts: Opts, target_name: str | None) -> None:
 def data_remove(opts: Opts, tables: tuple[str, ...]) -> None:
     """Stop tracking these tables' rows (deletes their Data file; the rows stay in the database)."""
     cfg = _load_config(opts)
-    folder, _ = read_folder(cfg.scripts_dir)
+    try:
+        folder, _ = read_folder(cfg.scripts_dir)
+    except SqlEncodingError as exc:
+        fail(opts, "encoding", str(exc))
+        raise
     tracked = [k for k in folder if k.type == "data"]
     removed = [k for k in tracked if any(matches(k, t) for t in tables)]
     unknown = [t for t in tables if not any(matches(k, t) for k in tracked)]
@@ -229,6 +234,9 @@ def deploy(
         files = git_ops.read_tree(root, commit, cfg.scripts_dir)
     except git_ops.GitError as exc:
         fail(opts, "git", str(exc))
+        raise
+    except SqlEncodingError as exc:
+        fail(opts, "encoding", str(exc))
         raise
     state = _read_state(opts, target_name, files=files)
     target = state.target

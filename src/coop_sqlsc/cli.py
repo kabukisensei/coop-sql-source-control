@@ -63,6 +63,7 @@ from .layout import (
 from .locks import Lock, LockError, LockStore
 from .migrations import BEFORE, Applied, Migration
 from .objects import OBJECT_TYPES, TYPE_LABELS, ObjectKey
+from .sqlfile import SqlEncodingError, read_sql
 from .sqltext import same_line_endings
 from .sync import BOTH, DATABASE, REPO, UNKNOWN, SyncRecord
 
@@ -357,7 +358,11 @@ def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | 
     differences = state.changes()
     # Files that already match the database but are not committed yet (from `script`,
     # `data add` or an applied edit) count too: commit takes them, so status shows them.
-    changes = sorted(differences + _uncommitted(state, {c.key for c in differences}), key=lambda c: c.key.sort_key)
+    try:
+        changes = sorted(differences + _uncommitted(state, {c.key for c in differences}), key=lambda c: c.key.sort_key)
+    except SqlEncodingError as exc:
+        fail(opts, "encoding", str(exc))
+        raise
     counts = summarize(changes)
     sides = _sides(changes)
     held, who, _ = _peek_locks(state, as_user)
@@ -434,7 +439,12 @@ def diff(opts: Opts, objects: tuple[str, ...], target_name: str | None, context:
         return
     if not changes:
         console.print("[green]✓[/] No differences" + (f" for {', '.join(objects)}." if objects else "."))
-        for change in _filter(_uncommitted(state, set()), objects):
+        try:
+            pending = _filter(_uncommitted(state, set()), objects)
+        except SqlEncodingError as exc:
+            fail(opts, "encoding", str(exc))
+            raise
+        for change in pending:
             console.print(f"  {escape(change.key.display)}: {_side_note(change)} ([bold]sqlsc commit[/]).")
         return
     for change, item in zip(changes, items, strict=True):
@@ -535,7 +545,11 @@ def commit(
         state.warnings.append(git_info["identity_warning"])
     _refuse_other_layout(opts, state)
     differences = state.changes()
-    pending = _uncommitted(state, {c.key for c in differences})
+    try:
+        pending = _uncommitted(state, {c.key for c in differences})
+    except SqlEncodingError as exc:
+        fail(opts, "encoding", str(exc))
+        raise
     changes = _filter(differences + pending, objects)
     held, who, unreadable = _peek_locks(state, as_user)
     skipped: list[Change] = []
@@ -1149,7 +1163,11 @@ def checkin(
             _refuse_other_layout(opts, state)
             wanted = set(keys)
             differences = state.changes()
-            pending = _uncommitted(state, {c.key for c in differences})
+            try:
+                pending = _uncommitted(state, {c.key for c in differences})
+            except SqlEncodingError as exc:
+                fail(opts, "encoding", str(exc))
+                raise
             changes = [c for c in differences + pending if c.key in wanted]
             pulled = _just_pulled(changes, git_info)
             held_back = [c for c in changes if not c.from_database or c in pulled]
@@ -1458,7 +1476,11 @@ def _resolve(
     opts: Opts, cfg: config_mod.Config, target: config_mod.Target, names: tuple[str, ...], object_type: str | None
 ) -> list[ObjectKey]:
     """The objects a user's names refer to: files in the repo first, then the live database."""
-    folder, _ = read_folder(cfg.scripts_dir)
+    try:
+        folder, _ = read_folder(cfg.scripts_dir)
+    except SqlEncodingError as exc:
+        fail(opts, "encoding", str(exc))
+        raise
     keys: list[ObjectKey] = []
     missing: list[str] = []
     for name in names:
@@ -1641,8 +1663,12 @@ def _read_state(opts: Opts, target_name: str | None, *, files: dict[str, str] | 
     except ConfigError as exc:
         fail(opts, "config", str(exc))
         raise
-    folder, unknown = read_folder(cfg.scripts_dir) if files is None else objects_from_files(files)
-    scripts = migrations_mod.read_folder(cfg.scripts_dir) if files is None else migrations_mod.from_files(files)
+    try:
+        folder, unknown = read_folder(cfg.scripts_dir) if files is None else objects_from_files(files)
+        scripts = migrations_mod.read_folder(cfg.scripts_dir) if files is None else migrations_mod.from_files(files)
+    except SqlEncodingError as exc:
+        fail(opts, "encoding", str(exc))
+        raise
     foreign = other_layout(sql_files(cfg.scripts_dir) if files is None else files)
     warnings: list[str] = []
     if foreign:
@@ -2084,8 +2110,8 @@ def _objects_vs_head(state: State, root: Path, rel: str) -> dict[ObjectKey, str]
     at_head = git_ops.head_text(root, rel if prefix == "." else f"{prefix}/{rel}")
     path = state.scripts_dir / rel
     try:
-        on_disk = path.read_text(encoding="utf-8-sig") if path.is_file() else None
-    except (OSError, UnicodeDecodeError):
+        on_disk = read_sql(path, rel) if path.is_file() else None
+    except OSError:
         on_disk = None
     before = layout_mod.file_objects(key, at_head) if at_head is not None else {}
     after = layout_mod.file_objects(key, on_disk) if on_disk is not None else {}
