@@ -10,8 +10,16 @@ Rows are scoped by repo, so one lock database can serve many repos. A lock
 records who holds it (their git e-mail, or `--as`) and the database login
 that took it, which the optional edit guard compares against.
 
-Types stay within what Fabric Warehouse accepts (varchar, datetime2) so the
-same table works on every kind of target.
+SchemaName, ObjectName and LockedBy are nvarchar. A varchar column is stored
+in the database collation's code page, so under a Latin1 collation a name such
+as 売上 is saved as ??, the lock cannot be released, and the edit guard never
+matches. The other columns stay varchar and datetime2, which every target
+accepts (nvarchar does too, including Fabric Warehouse).
+
+ensure() creates a missing table with those types. When the table is already
+there it converts any of those columns that are still varchar, once, inside a
+transaction. A name already stored as ?? cannot be recovered. Without ALTER
+permission the table is left unchanged and a warning is recorded.
 """
 
 from __future__ import annotations
@@ -19,6 +27,7 @@ from __future__ import annotations
 import getpass
 import re
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,22 +39,45 @@ from .objects import ObjectKey
 SCHEMA = "sqlsc"
 TABLE = "sqlsc.ObjectLock"
 
-CREATE_SCHEMA = "IF SCHEMA_ID('sqlsc') IS NULL EXEC ('CREATE SCHEMA sqlsc')"
+# Identifiers and the person who holds the lock. Lengths match the varchar columns
+# this table used to have (sysname is nvarchar(128); LockedBy was varchar(256)).
+NAME_COLUMNS: tuple[tuple[str, int], ...] = (
+    ("SchemaName", 128),
+    ("ObjectName", 128),
+    ("LockedBy", 256),
+)
+_NAME_COLUMN_LENGTH = dict(NAME_COLUMNS)
+
+# Shown once per ensure() when this login cannot change the table. Lock commands
+# keep working; only the nvarchar conversion is skipped.
+NVARCHAR_PERMISSION_WARNING = (
+    "Could not convert sqlsc.ObjectLock's name columns from varchar to nvarchar because "
+    "ALTER permission was denied. The table was left unchanged. Non-ASCII names can be "
+    "stored as '?' and then cannot be released, and the edit guard will not match them. "
+    "Ask someone with ALTER rights to run `sqlsc checkout` once. ASCII names still work."
+)
+TRIGGER_PERMISSION_WARNING = (
+    "Could not update the sqlsc_guard trigger to use nvarchar because permission was denied. "
+    "The trigger was left unchanged, so a non-ASCII name can fail to trip the edit guard "
+    "until someone allowed to create a database trigger runs `sqlsc guard install`."
+)
+
+CREATE_SCHEMA = "IF SCHEMA_ID(N'sqlsc') IS NULL EXEC (N'CREATE SCHEMA sqlsc')"
 CREATE_TABLE = """
-IF OBJECT_ID('sqlsc.ObjectLock') IS NULL
+IF OBJECT_ID(N'sqlsc.ObjectLock') IS NULL
 CREATE TABLE sqlsc.ObjectLock
 (
       Repo varchar(400) NOT NULL
      ,ObjectType varchar(20) NOT NULL
-     ,SchemaName varchar(128) NOT NULL
-     ,ObjectName varchar(128) NOT NULL
-     ,LockedBy varchar(256) NOT NULL
+     ,SchemaName nvarchar(128) NOT NULL
+     ,ObjectName nvarchar(128) NOT NULL
+     ,LockedBy nvarchar(256) NOT NULL
      ,LoginName varchar(256) NOT NULL
      ,LockedAt datetime2(0) NOT NULL
      ,Note varchar(400) NULL
 )
 """
-TABLE_EXISTS = "SELECT CASE WHEN OBJECT_ID('sqlsc.ObjectLock') IS NULL THEN 0 ELSE 1 END"
+TABLE_EXISTS = "SELECT CASE WHEN OBJECT_ID(N'sqlsc.ObjectLock') IS NULL THEN 0 ELSE 1 END"
 LIST = (
     "SELECT Repo, ObjectType, SchemaName, ObjectName, LockedBy, LoginName, LockedAt, Note "
     "FROM sqlsc.ObjectLock WHERE (? IS NULL OR Repo = ?) ORDER BY SchemaName, ObjectName"
@@ -82,6 +114,7 @@ class LockStore:
     def __init__(self, conn: Any, *, transactional: bool) -> None:
         self.conn = conn
         self.transactional = transactional
+        self.warnings: list[str] = []
 
     # --- reading -----------------------------------------------------------------------
 
@@ -102,9 +135,22 @@ class LockStore:
     # --- writing -----------------------------------------------------------------------
 
     def ensure(self) -> bool:
-        """Creates the schema and table when missing. Returns True when it created them."""
-        if self.exists():
-            return False
+        """Creates the schema and table when missing. Returns True when it created them.
+
+        An existing table is upgraded in place: SchemaName, ObjectName and LockedBy
+        that are still varchar become nvarchar of the same length and nullability,
+        inside one transaction, and the edit guard is rewritten when its @owner
+        variable is still varchar. A second call does nothing. Characters already
+        stored as '?' are not recoverable. Without ALTER permission the table is
+        left as it is and `warnings` says so.
+        """
+        if not self.exists():
+            self._create()
+            return True
+        self._migrate_name_columns()
+        return False
+
+    def _create(self) -> None:
         cur = self.conn.cursor()
         try:
             cur.execute(CREATE_SCHEMA)
@@ -114,7 +160,83 @@ class LockStore:
                 f"Could not create the lock table sqlsc.ObjectLock: {exc}. Ask someone with CREATE TABLE "
                 "rights to run `sqlsc checkout` once, or point `locks: target:` in sqlsc.yml at another database."
             ) from exc
-        return True
+
+    def _migrate_name_columns(self) -> None:
+        try:
+            statements = self._name_migration_statements()
+        except Exception as exc:  # pyodbc.Error, or LockError for an index we cannot rebuild
+            if is_permission_error(exc):
+                self.warnings.append(NVARCHAR_PERMISSION_WARNING)
+                return
+            raise
+        if not statements:
+            return
+        trigger = [statement for statement in statements if _is_trigger_batch(statement)]
+        table = [statement for statement in statements if statement not in trigger]
+        # The table change is one transaction. A permission failure rolls it back and
+        # leaves the trigger alone, so lock commands keep the behavior they have today.
+        if table:
+            try:
+                self._execute_table_migration(table)
+            except Exception as exc:
+                if is_permission_error(exc):
+                    self.warnings.append(NVARCHAR_PERMISSION_WARNING)
+                    return
+                raise
+        for statement in trigger:
+            try:
+                self.conn.cursor().execute(statement)
+            except Exception as exc:
+                if is_permission_error(exc):
+                    self.warnings.append(TRIGGER_PERMISSION_WARNING)
+                    return
+                raise
+
+    def _name_migration_statements(self) -> tuple[str, ...]:
+        cur = self.conn.cursor()
+        columns = [column_from_catalog(*row) for row in cur.execute(LOCK_COLUMNS_SQL).fetchall()]
+        indexes = indexes_from_catalog(cur.execute(LOCK_INDEXES_SQL).fetchall())
+        defaults = defaults_from_catalog(cur.execute(LOCK_DEFAULTS_SQL).fetchall())
+        checks = checks_from_catalog(cur.execute(LOCK_CHECKS_SQL).fetchall())
+        foreign_keys = foreign_keys_from_catalog(cur.execute(LOCK_FOREIGN_KEYS_SQL).fetchall())
+        foreign_keys += inbound_foreign_keys_from_catalog(cur.execute(LOCK_INBOUND_FOREIGN_KEYS_SQL).fetchall())
+        statistics = statistics_from_catalog(cur.execute(LOCK_STATISTICS_SQL).fetchall())
+        trigger = cur.execute(LOCK_TRIGGER_SQL).fetchone()
+        return migration_statements(
+            columns,
+            indexes=indexes,
+            defaults=defaults,
+            checks=checks,
+            foreign_keys=foreign_keys,
+            statistics=statistics,
+            trigger_definition=None if trigger is None else trigger[0],
+        )
+
+    def _execute_table_migration(self, statements: Sequence[str]) -> None:
+        """Drops, alters and recreates in one transaction on targets that have them.
+
+        A failure rolls that work back. Fabric Warehouse has no user transaction;
+        the statements run one by one there, the same way other writes to it do.
+        The guard trigger is not included: CREATE TRIGGER has to be the first
+        statement of its own batch, so the caller runs it after this commits.
+        """
+        if not self.transactional:
+            cur = self.conn.cursor()
+            for statement in statements:
+                cur.execute(statement)
+            return
+        self._begin()
+        try:
+            cur = self.conn.cursor()
+            for statement in statements:
+                cur.execute(statement)
+            self._commit()
+        except Exception:
+            try:
+                self._rollback()
+            except Exception:
+                pass
+            raise
 
     def acquire(
         self, keys: list[ObjectKey], *, repo: str, who: str, note: str | None
@@ -385,14 +507,14 @@ FOR {GUARD_EVENTS}
 AS
 BEGIN
     SET NOCOUNT ON;
-    IF OBJECT_ID('sqlsc.ObjectLock') IS NULL RETURN;
+    IF OBJECT_ID(N'sqlsc.ObjectLock') IS NULL RETURN;
     DECLARE @event xml = EVENTDATA();
-    DECLARE @type nvarchar(128) = @event.value('(/EVENT_INSTANCE/ObjectType)[1]', 'nvarchar(128)');
-    DECLARE @schema nvarchar(128) = @event.value('(/EVENT_INSTANCE/SchemaName)[1]', 'nvarchar(128)');
+    DECLARE @type nvarchar(128) = @event.value('(/EVENT_INSTANCE/ObjectType)[1]', N'nvarchar(128)');
+    DECLARE @schema nvarchar(128) = @event.value('(/EVENT_INSTANCE/SchemaName)[1]', N'nvarchar(128)');
     DECLARE @name nvarchar(128) = CASE WHEN @type = N'INDEX'
-        THEN @event.value('(/EVENT_INSTANCE/TargetObjectName)[1]', 'nvarchar(128)')
-        ELSE @event.value('(/EVENT_INSTANCE/ObjectName)[1]', 'nvarchar(128)') END;
-    DECLARE @owner varchar(256), @since datetime2(0);
+        THEN @event.value('(/EVENT_INSTANCE/TargetObjectName)[1]', N'nvarchar(128)')
+        ELSE @event.value('(/EVENT_INSTANCE/ObjectName)[1]', N'nvarchar(128)') END;
+    DECLARE @owner nvarchar(256), @since datetime2(0);
     SELECT TOP (1) @owner = LockedBy, @since = LockedAt
     FROM sqlsc.ObjectLock
     WHERE SchemaName = @schema AND ObjectName = @name AND LoginName <> ORIGINAL_LOGIN();
@@ -404,5 +526,553 @@ BEGIN
         THROW 50001, @message, 1;
     END
 END"""
-GUARD_EXISTS = f"SELECT COUNT(*) FROM sys.triggers WHERE parent_class = 0 AND name = '{GUARD_NAME}'"
+GUARD_EXISTS = f"SELECT COUNT(*) FROM sys.triggers WHERE parent_class = 0 AND name = N'{GUARD_NAME}'"
 GUARD_DROP = f"DROP TRIGGER IF EXISTS {GUARD_NAME} ON DATABASE"
+
+# --- upgrading an existing varchar lock table -----------------------------------------------
+
+_LOCK_TABLE = "[sqlsc].[ObjectLock]"
+_OWNER_VARCHAR = re.compile(r"@owner\s+varchar\b", re.IGNORECASE)
+_PERMISSION_NUMBERS = ("(229)", "(262)", "(300)")
+
+LOCK_COLUMNS_SQL = """
+SELECT c.name, TYPE_NAME(c.user_type_id), c.max_length, c.is_nullable
+FROM sys.columns AS c
+WHERE c.object_id = OBJECT_ID(N'sqlsc.ObjectLock')
+ORDER BY c.column_id
+"""
+# Key columns before included columns, so the recreate list keeps key order.
+LOCK_INDEXES_SQL = """
+SELECT i.name, i.is_primary_key, i.is_unique, i.is_unique_constraint, i.type_desc, i.filter_definition,
+       i.is_disabled, c.name, ic.is_descending_key, ic.is_included_column, kc.name
+FROM sys.indexes AS i
+JOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+LEFT JOIN sys.key_constraints AS kc ON kc.parent_object_id = i.object_id AND kc.unique_index_id = i.index_id
+WHERE i.object_id = OBJECT_ID(N'sqlsc.ObjectLock') AND i.type > 0 AND i.is_hypothetical = 0 AND i.name IS NOT NULL
+ORDER BY i.index_id, ic.is_included_column, ic.key_ordinal, ic.index_column_id
+"""
+LOCK_DEFAULTS_SQL = """
+SELECT dc.name, c.name, dc.definition
+FROM sys.default_constraints AS dc
+JOIN sys.columns AS c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id
+WHERE dc.parent_object_id = OBJECT_ID(N'sqlsc.ObjectLock')
+ORDER BY dc.name
+"""
+LOCK_CHECKS_SQL = """
+SELECT cc.name, cc.definition, cc.is_disabled, cc.is_not_trusted
+FROM sys.check_constraints AS cc
+WHERE cc.parent_object_id = OBJECT_ID(N'sqlsc.ObjectLock')
+ORDER BY cc.name
+"""
+LOCK_FOREIGN_KEYS_SQL = """
+SELECT fk.name, COL_NAME(fkc.parent_object_id, fkc.parent_column_id),
+       OBJECT_SCHEMA_NAME(fk.referenced_object_id), OBJECT_NAME(fk.referenced_object_id),
+       COL_NAME(fkc.referenced_object_id, fkc.referenced_column_id),
+       fk.delete_referential_action_desc, fk.update_referential_action_desc, fk.is_disabled, fk.is_not_trusted
+FROM sys.foreign_keys AS fk
+JOIN sys.foreign_key_columns AS fkc ON fkc.constraint_object_id = fk.object_id
+WHERE fk.parent_object_id = OBJECT_ID(N'sqlsc.ObjectLock')
+ORDER BY fk.name, fkc.constraint_column_id
+"""
+# Foreign keys on other tables that reference this one. Dropping a primary key
+# that covers a name column fails while any of these remain.
+LOCK_INBOUND_FOREIGN_KEYS_SQL = """
+SELECT fk.name, OBJECT_SCHEMA_NAME(fk.parent_object_id), OBJECT_NAME(fk.parent_object_id),
+       COL_NAME(fkc.parent_object_id, fkc.parent_column_id),
+       COL_NAME(fkc.referenced_object_id, fkc.referenced_column_id),
+       fk.delete_referential_action_desc, fk.update_referential_action_desc, fk.is_disabled, fk.is_not_trusted
+FROM sys.foreign_keys AS fk
+JOIN sys.foreign_key_columns AS fkc ON fkc.constraint_object_id = fk.object_id
+WHERE fk.referenced_object_id = OBJECT_ID(N'sqlsc.ObjectLock')
+  AND fk.parent_object_id <> OBJECT_ID(N'sqlsc.ObjectLock')
+ORDER BY fk.name, fkc.constraint_column_id
+"""
+LOCK_STATISTICS_SQL = """
+SELECT s.name, c.name, s.filter_definition
+FROM sys.stats AS s
+JOIN sys.stats_columns AS sc ON sc.object_id = s.object_id AND sc.stats_id = s.stats_id
+JOIN sys.columns AS c ON c.object_id = sc.object_id AND c.column_id = sc.column_id
+WHERE s.object_id = OBJECT_ID(N'sqlsc.ObjectLock') AND s.user_created = 1
+ORDER BY s.stats_id, sc.stats_column_id
+"""
+LOCK_TRIGGER_SQL = """
+SELECT m.definition
+FROM sys.triggers AS t
+JOIN sys.sql_modules AS m ON m.object_id = t.object_id
+WHERE t.parent_class = 0 AND t.name = N'sqlsc_guard'
+"""
+
+
+@dataclass(frozen=True)
+class LockColumn:
+    name: str
+    type_name: str
+    length: int  # characters; -1 means max
+    nullable: bool
+
+
+@dataclass(frozen=True)
+class IndexedColumn:
+    name: str
+    descending: bool = False
+    included: bool = False
+
+
+@dataclass(frozen=True)
+class IndexArtifact:
+    """A primary key, unique constraint, unique index or index on the lock table."""
+
+    name: str
+    index_name: str
+    kind: str  # primary_key, unique_constraint, unique_index, index
+    type_desc: str
+    columns: tuple[IndexedColumn, ...]
+    filter_definition: str | None = None
+    disabled: bool = False
+
+    @property
+    def column_names(self) -> tuple[str, ...]:
+        return tuple(column.name for column in self.columns)
+
+
+@dataclass(frozen=True)
+class DefaultArtifact:
+    name: str
+    column: str
+    definition: str
+
+
+@dataclass(frozen=True)
+class CheckArtifact:
+    name: str
+    definition: str
+    disabled: bool = False
+    not_trusted: bool = False
+
+
+@dataclass(frozen=True)
+class ForeignKeyArtifact:
+    name: str
+    columns: tuple[str, ...]
+    ref_schema: str
+    ref_table: str
+    ref_columns: tuple[str, ...]
+    on_delete: str = "NO_ACTION"
+    on_update: str = "NO_ACTION"
+    disabled: bool = False
+    not_trusted: bool = False
+    # Set when another table references the lock table. `columns` are then the
+    # child columns and `ref_columns` are the lock-table columns.
+    child_schema: str = ""
+    child_table: str = ""
+
+    @property
+    def inbound(self) -> bool:
+        return bool(self.child_table)
+
+
+@dataclass(frozen=True)
+class StatisticArtifact:
+    name: str
+    columns: tuple[str, ...]
+    filter_definition: str | None = None
+
+
+def is_permission_error(exc: BaseException) -> bool:
+    """True when SQL Server refused a statement for lack of rights.
+
+    The text is the English message the CI image returns. The numbers are the
+    same in every language: 229 on an object, 262 and 300 in a database.
+    """
+    text = str(exc)
+    if "permission" in text.lower():
+        return True
+    return any(number in text for number in _PERMISSION_NUMBERS)
+
+
+def column_from_catalog(name: str, type_name: str, max_length: int, is_nullable: bool) -> LockColumn:
+    """One sys.columns row. `max_length` is bytes, as SQL Server stores it."""
+    base = (type_name or "").strip().lower()
+    if max_length is None or int(max_length) == 0:
+        length = 0
+    elif int(max_length) < 0:
+        length = -1
+    elif base in ("nvarchar", "nchar"):
+        length = int(max_length) // 2
+    else:
+        length = int(max_length)
+    return LockColumn(str(name), base, length, bool(is_nullable))
+
+
+def indexes_from_catalog(rows: Sequence[Sequence[Any]]) -> tuple[IndexArtifact, ...]:
+    """Groups index-column rows. Callers pass them in key order, included columns last."""
+    grouped: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for row in rows:
+        index_name = str(row[0])
+        constraint_name = row[10]
+        key = f"{constraint_name or index_name}\0{index_name}"
+        if key not in grouped:
+            if row[1]:
+                kind = "primary_key"
+            elif row[3]:
+                kind = "unique_constraint"
+            elif row[2]:
+                kind = "unique_index"
+            else:
+                kind = "index"
+            grouped[key] = {
+                "name": str(constraint_name or index_name),
+                "index_name": index_name,
+                "kind": kind,
+                "type_desc": str(row[4] or "").upper(),
+                "filter": row[5] or None,
+                "disabled": bool(row[6]),
+                "columns": [],
+            }
+            order.append(key)
+        grouped[key]["columns"].append(IndexedColumn(str(row[7]), descending=bool(row[8]), included=bool(row[9])))
+    return tuple(
+        IndexArtifact(
+            name=grouped[key]["name"],
+            index_name=grouped[key]["index_name"],
+            kind=grouped[key]["kind"],
+            type_desc=grouped[key]["type_desc"],
+            columns=tuple(grouped[key]["columns"]),
+            filter_definition=grouped[key]["filter"],
+            disabled=grouped[key]["disabled"],
+        )
+        for key in order
+    )
+
+
+def defaults_from_catalog(rows: Sequence[Sequence[Any]]) -> tuple[DefaultArtifact, ...]:
+    return tuple(DefaultArtifact(str(row[0]), str(row[1]), str(row[2])) for row in rows)
+
+
+def checks_from_catalog(rows: Sequence[Sequence[Any]]) -> tuple[CheckArtifact, ...]:
+    return tuple(CheckArtifact(str(row[0]), str(row[1]), bool(row[2]), bool(row[3])) for row in rows)
+
+
+def foreign_keys_from_catalog(rows: Sequence[Sequence[Any]]) -> tuple[ForeignKeyArtifact, ...]:
+    """Outbound keys. Columns: name, column, ref schema, ref table, ref column, delete, update, disabled, untrusted."""
+    return tuple(_foreign_key(item, inbound=False) for item in _foreign_key_groups(rows).values())
+
+
+def inbound_foreign_keys_from_catalog(rows: Sequence[Sequence[Any]]) -> tuple[ForeignKeyArtifact, ...]:
+    """Keys that reference the lock table.
+
+    Columns: name, child schema, child table, child column, lock column, delete, update, disabled, untrusted.
+    """
+    grouped: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        name = str(row[0])
+        item = grouped.setdefault(
+            name,
+            {
+                "columns": [],
+                "ref_columns": [],
+                "schema": str(row[1]),
+                "table": str(row[2]),
+                "on_delete": str(row[5] or "NO_ACTION"),
+                "on_update": str(row[6] or "NO_ACTION"),
+                "disabled": bool(row[7]),
+                "not_trusted": bool(row[8]),
+            },
+        )
+        item["columns"].append(str(row[3]))
+        item["ref_columns"].append(str(row[4]))
+    return tuple(_foreign_key(grouped[name], name, inbound=True) for name in grouped)
+
+
+def _foreign_key_groups(rows: Sequence[Sequence[Any]]) -> dict[str, dict[str, Any]]:
+    grouped: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        name = str(row[0])
+        item = grouped.setdefault(
+            name,
+            {
+                "name": name,
+                "columns": [],
+                "ref_columns": [],
+                "schema": str(row[2]),
+                "table": str(row[3]),
+                "on_delete": str(row[5] or "NO_ACTION"),
+                "on_update": str(row[6] or "NO_ACTION"),
+                "disabled": bool(row[7]),
+                "not_trusted": bool(row[8]),
+            },
+        )
+        item["columns"].append(str(row[1]))
+        item["ref_columns"].append(str(row[4]))
+    return grouped
+
+
+def _foreign_key(item: dict[str, Any], name: str | None = None, *, inbound: bool) -> ForeignKeyArtifact:
+    key = name if name is not None else str(item["name"])
+    child_schema = item["schema"] if inbound else ""
+    child_table = item["table"] if inbound else ""
+    ref_schema = "sqlsc" if inbound else item["schema"]
+    ref_table = "ObjectLock" if inbound else item["table"]
+    return ForeignKeyArtifact(
+        key,
+        tuple(item["columns"]),
+        ref_schema,
+        ref_table,
+        tuple(item["ref_columns"]),
+        item["on_delete"],
+        item["on_update"],
+        item["disabled"],
+        item["not_trusted"],
+        child_schema,
+        child_table,
+    )
+
+
+def statistics_from_catalog(rows: Sequence[Sequence[Any]]) -> tuple[StatisticArtifact, ...]:
+    grouped: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for row in rows:
+        name = str(row[0])
+        if name not in grouped:
+            grouped[name] = {"columns": [], "filter": row[2] or None}
+            order.append(name)
+        grouped[name]["columns"].append(str(row[1]))
+    return tuple(StatisticArtifact(name, tuple(grouped[name]["columns"]), grouped[name]["filter"]) for name in order)
+
+
+def migration_statements(
+    columns: Sequence[LockColumn],
+    *,
+    indexes: Sequence[IndexArtifact] = (),
+    defaults: Sequence[DefaultArtifact] = (),
+    checks: Sequence[CheckArtifact] = (),
+    foreign_keys: Sequence[ForeignKeyArtifact] = (),
+    statistics: Sequence[StatisticArtifact] = (),
+    trigger_definition: str | None = None,
+) -> tuple[str, ...]:
+    """SQL that converts varchar name columns to nvarchar, or () when nothing is varchar.
+
+    Only columns that TYPE_NAME still reports as varchar are altered, and only
+    to nvarchar of the same character length and nullability. A primary key,
+    unique constraint, index, check, default, foreign key or user-created
+    statistic that covers one of those columns is dropped and recreated around
+    the ALTER, because SQL Server refuses the type change while it exists.
+    The guard trigger is included when its text still declares @owner as varchar.
+    A missing trigger is left missing. Rows already stored as '?' are not rewritten.
+    """
+    changing = _varchar_name_columns(columns)
+    rewrite_trigger = trigger_declares_varchar_owner(trigger_definition)
+    if not changing and not rewrite_trigger:
+        return ()
+    if not changing:
+        return (GUARD_SQL,)
+    names = {column.name for column in changing}
+    inbound = [fk for fk in foreign_keys if fk.inbound and _overlaps(names, fk.ref_columns)]
+    outbound = [fk for fk in foreign_keys if not fk.inbound and _overlaps(names, fk.columns)]
+    covering_checks = [check for check in checks if any(_mentions_column(check.definition, name) for name in names)]
+    covering_defaults = [default for default in defaults if default.column in names]
+    covering_indexes = [index for index in indexes if _overlaps(names, index.column_names)]
+    _reject_unsupported(covering_indexes)
+    covering_stats = [stat for stat in statistics if _overlaps(names, stat.columns)]
+    drops = (
+        [_drop_foreign_key(fk) for fk in inbound]
+        + [_drop_foreign_key(fk) for fk in outbound]
+        + [_drop_constraint(check.name) for check in covering_checks]
+        + [_drop_constraint(default.name) for default in covering_defaults]
+        + [_drop_index(index) for index in covering_indexes]
+        + [_drop_statistic(stat) for stat in covering_stats]
+    )
+    alters = [_alter_column(column) for column in changing]
+    creates = (
+        [_create_statistic(stat) for stat in covering_stats]
+        + _recreate_indexes(covering_indexes)
+        + [_create_default(default) for default in covering_defaults]
+        + _recreate_checks(covering_checks)
+        + _recreate_foreign_keys(outbound)
+        + _recreate_foreign_keys(inbound)
+    )
+    statements = drops + alters + creates
+    if rewrite_trigger:
+        statements.append(GUARD_SQL)
+    return tuple(statements)
+
+
+def _is_trigger_batch(statement: str) -> bool:
+    return statement.lstrip().upper().startswith("CREATE OR ALTER TRIGGER")
+
+
+def trigger_declares_varchar_owner(definition: str | None) -> bool:
+    """True only when the installed guard still assigns the holder to a varchar variable.
+
+    No trigger, or a definition we cannot read, is left alone: ensure() does not
+    install the guard, and a second run must not rewrite a trigger it cannot see.
+    """
+    return bool(definition and _OWNER_VARCHAR.search(definition))
+
+
+def _varchar_name_columns(columns: Sequence[LockColumn]) -> tuple[LockColumn, ...]:
+    by_name = {column.name: column for column in columns}
+    return tuple(
+        by_name[name] for name, _length in NAME_COLUMNS if name in by_name and by_name[name].type_name == "varchar"
+    )
+
+
+def _overlaps(wanted: set[str], columns: Sequence[str]) -> bool:
+    return any(column in wanted for column in columns)
+
+
+def _reject_unsupported(indexes: Sequence[IndexArtifact]) -> None:
+    for index in indexes:
+        if index.type_desc not in ("CLUSTERED", "NONCLUSTERED"):
+            raise LockError(
+                f"sqlsc.ObjectLock has an index '{index.index_name}' of type {index.type_desc or 'unknown'}, "
+                "which this upgrade cannot rebuild. Drop that index, run `sqlsc checkout` once, and create it again."
+            )
+
+
+def _ident(name: str) -> str:
+    return "[" + name.replace("]", "]]") + "]"
+
+
+def _qualified(schema: str, table: str) -> str:
+    return f"{_ident(schema)}.{_ident(table)}"
+
+
+def _key_list(columns: Sequence[IndexedColumn]) -> str:
+    keys = [column for column in columns if not column.included]
+    return ", ".join(f"{_ident(column.name)} {'DESC' if column.descending else 'ASC'}" for column in keys)
+
+
+def _include_clause(columns: Sequence[IndexedColumn]) -> str:
+    included = [column for column in columns if column.included]
+    if not included:
+        return ""
+    return " INCLUDE (" + ", ".join(_ident(column.name) for column in included) + ")"
+
+
+def _where_clause(predicate: str | None) -> str:
+    return f" WHERE {predicate}" if predicate else ""
+
+
+def _alter_column(column: LockColumn) -> str:
+    if column.length < 0:
+        size = "max"
+    elif column.length > 0:
+        size = str(column.length)
+    else:
+        size = str(_NAME_COLUMN_LENGTH[column.name])
+    nullability = "NULL" if column.nullable else "NOT NULL"
+    return f"ALTER TABLE {_LOCK_TABLE} ALTER COLUMN {_ident(column.name)} nvarchar({size}) {nullability}"
+
+
+def _drop_constraint(name: str) -> str:
+    return f"ALTER TABLE {_LOCK_TABLE} DROP CONSTRAINT {_ident(name)}"
+
+
+def _drop_index(index: IndexArtifact) -> str:
+    if index.kind in ("primary_key", "unique_constraint"):
+        return _drop_constraint(index.name)
+    return f"DROP INDEX {_ident(index.index_name)} ON {_LOCK_TABLE}"
+
+
+def _drop_foreign_key(fk: ForeignKeyArtifact) -> str:
+    table = _qualified(fk.child_schema, fk.child_table) if fk.inbound else _LOCK_TABLE
+    return f"ALTER TABLE {table} DROP CONSTRAINT {_ident(fk.name)}"
+
+
+def _drop_statistic(stat: StatisticArtifact) -> str:
+    return f"DROP STATISTICS {_LOCK_TABLE}.{_ident(stat.name)}"
+
+
+def _create_index(index: IndexArtifact) -> str:
+    unique = "UNIQUE " if index.kind == "unique_index" else ""
+    clustered = "CLUSTERED" if index.type_desc == "CLUSTERED" else "NONCLUSTERED"
+    return (
+        f"CREATE {unique}{clustered} INDEX {_ident(index.index_name)} ON {_LOCK_TABLE} "
+        f"({_key_list(index.columns)}){_include_clause(index.columns)}{_where_clause(index.filter_definition)}"
+    )
+
+
+def _create_key(index: IndexArtifact) -> str:
+    kind = "PRIMARY KEY" if index.kind == "primary_key" else "UNIQUE"
+    clustered = "CLUSTERED" if index.type_desc == "CLUSTERED" else "NONCLUSTERED"
+    return (
+        f"ALTER TABLE {_LOCK_TABLE} ADD CONSTRAINT {_ident(index.name)} {kind} {clustered} ({_key_list(index.columns)})"
+    )
+
+
+def _recreate_indexes(indexes: Sequence[IndexArtifact]) -> list[str]:
+    statements: list[str] = []
+    for index in indexes:
+        create = _create_key if index.kind in ("primary_key", "unique_constraint") else _create_index
+        statements.append(create(index))
+        if index.disabled:
+            statements.append(f"ALTER INDEX {_ident(index.index_name)} ON {_LOCK_TABLE} DISABLE")
+    return statements
+
+
+def _create_default(default: DefaultArtifact) -> str:
+    return (
+        f"ALTER TABLE {_LOCK_TABLE} ADD CONSTRAINT {_ident(default.name)} "
+        f"DEFAULT {default.definition} FOR {_ident(default.column)}"
+    )
+
+
+def _trust(not_trusted: bool, disabled: bool) -> str:
+    return "NOCHECK" if not_trusted or disabled else "CHECK"
+
+
+def _recreate_checks(checks: Sequence[CheckArtifact]) -> list[str]:
+    statements: list[str] = []
+    for check in checks:
+        statements.append(
+            f"ALTER TABLE {_LOCK_TABLE} WITH {_trust(check.not_trusted, check.disabled)} "
+            f"ADD CONSTRAINT {_ident(check.name)} CHECK {check.definition}"
+        )
+        if check.disabled:
+            statements.append(f"ALTER TABLE {_LOCK_TABLE} NOCHECK CONSTRAINT {_ident(check.name)}")
+    return statements
+
+
+_FK_ACTIONS = {"NO_ACTION": "", "CASCADE": "CASCADE", "SET_NULL": "SET NULL", "SET_DEFAULT": "SET DEFAULT"}
+
+
+def _fk_action(clause: str, action: str) -> str:
+    rendered = _FK_ACTIONS.get(action.upper())
+    if rendered is None:
+        rendered = action.replace("_", " ")
+    if not rendered:
+        return ""
+    return f" ON {clause} {rendered}"
+
+
+def _recreate_foreign_keys(foreign_keys: Sequence[ForeignKeyArtifact]) -> list[str]:
+    statements: list[str] = []
+    for fk in foreign_keys:
+        table = _qualified(fk.child_schema, fk.child_table) if fk.inbound else _LOCK_TABLE
+        columns = ", ".join(_ident(column) for column in fk.columns)
+        referenced = ", ".join(_ident(column) for column in fk.ref_columns)
+        statements.append(
+            f"ALTER TABLE {table} WITH {_trust(fk.not_trusted, fk.disabled)} ADD CONSTRAINT {_ident(fk.name)} "
+            f"FOREIGN KEY ({columns}) REFERENCES {_qualified(fk.ref_schema, fk.ref_table)} ({referenced})"
+            f"{_fk_action('DELETE', fk.on_delete)}{_fk_action('UPDATE', fk.on_update)}"
+        )
+        if fk.disabled:
+            statements.append(f"ALTER TABLE {table} NOCHECK CONSTRAINT {_ident(fk.name)}")
+    return statements
+
+
+def _create_statistic(stat: StatisticArtifact) -> str:
+    columns = ", ".join(_ident(column) for column in stat.columns)
+    return f"CREATE STATISTICS {_ident(stat.name)} ON {_LOCK_TABLE} ({columns}){_where_clause(stat.filter_definition)}"
+
+
+def _mentions_column(expression: str, column: str) -> bool:
+    if not expression:
+        return False
+    bracketed = "[" + column.replace("]", "]]") + "]"
+    if bracketed.lower() in expression.lower():
+        return True
+    return re.search(rf"(?<![\w\[]){re.escape(column)}(?![\w\]])", expression, re.IGNORECASE) is not None
