@@ -164,7 +164,7 @@ def render(
         lines.append(f"    {'      ' if i == 0 else '     ,'}CAST(v.{name} AS {col.sql_type}) AS {name}")
     lines += ["    FROM", "    (", "        VALUES"]
     for i, row in enumerate(rows):
-        values = ", ".join(_literal(value, col.kind) for value, col in zip(row, columns, strict=True))
+        values = ", ".join(_literal(value, col) for value, col in zip(row, columns, strict=True))
         lines.append(f"        {'      ' if i == 0 else '     ,'}({values})")
     lines += [f"    ) AS v ({', '.join(names)})", ") AS source"]
     by_name = {c.name: c for c in columns}
@@ -215,9 +215,10 @@ def _comparable(side: str, col: DataColumn, binary_compare: bool) -> str:
     return ref
 
 
-def _literal(value: Any, kind: str) -> str:
+def _literal(value: Any, column: DataColumn) -> str:
     if value is None:
         return "NULL"
+    kind = column.kind
     if kind == "num":
         return str(value)
     if kind == "bin":
@@ -238,7 +239,31 @@ def _literal(value: Any, kind: str) -> str:
             run += "''" if ch == "'" else ch
     if run or not parts:
         parts.append(f"{prefix}'{run}'")
-    return " + ".join(parts)
+    literal = " + ".join(parts)
+    if not _max_literal(column, text, len(parts)):
+        return literal
+    # Each piece is a non-max string. T-SQL truncates a `+` of those at 4,000
+    # nvarchar characters (8,000 varchar) inside the VALUES row, before the
+    # CAST in the SELECT. An empty (max) at the front makes the whole chain (max).
+    cast = "CAST('' AS varchar(max))" if kind == "str" else "CAST(N'' AS nvarchar(max))"
+    return f"{cast} + {literal}"
+
+
+def _max_literal(column: DataColumn, text: str, pieces: int) -> bool:
+    """Whether these pieces have to be joined as a (max) string.
+
+    One piece is left as it is: a literal past 4,000 or 8,000 characters is already
+    (max). Two or more pieces are each a non-max string. On a max or LOB column that
+    chain starts from an empty (max), including a short value, and so does any value
+    already longer than 4,000 nvarchar characters or 8,000 varchar characters. A
+    short chain on any other column still fits, and that script is unchanged.
+    """
+    if pieces < 2:
+        return False
+    if column.base_type in _LOB_TEXT or column.sql_type.endswith("(max)"):
+        return True
+    limit = 8000 if column.kind == "str" else 4000
+    return len(text) > limit
 
 
 def _kind(base: str) -> str:
