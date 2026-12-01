@@ -37,7 +37,7 @@ from coop_sqlsc.locks import (
 )
 
 from .conftest import connect
-from .test_integration import link
+from .test_integration import link, sqlsc
 from .test_phase3 import as_user
 
 SALES = "売上"
@@ -486,7 +486,7 @@ def test_unicode_name_locks_guards_and_releases_on_latin1(tmp_path, server, make
     conn.cursor().execute(f"CREATE LOGIN [{login}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF")
     try:
         conn.cursor().execute(f"CREATE USER [{login}] FOR LOGIN [{login}]; ALTER ROLE db_owner ADD MEMBER [{login}]")
-        assert as_user(config, "alice@example.com", "guard", "install")["installed"] is True
+        assert sqlsc(config, "guard", "install")["installed"] is True
         import pyodbc
 
         from coop_sqlsc.connect import pick_driver
