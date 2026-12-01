@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from pathlib import Path
 
@@ -41,9 +42,14 @@ def make_db(server):
     )
     created: list[str] = []
 
-    def factory(script: str | None = None) -> str:
+    def factory(script: str | None = None, *, collation: str | None = None) -> str:
         name = f"sqlsc_test_{uuid.uuid4().hex[:8]}"
-        master.cursor().execute(f"CREATE DATABASE [{name}]")
+        collate = ""
+        if collation:
+            if not re.fullmatch(r"[A-Za-z0-9_]+", collation):
+                raise ValueError(f"invalid collation {collation!r}")
+            collate = f" COLLATE {collation}"
+        master.cursor().execute(f"CREATE DATABASE [{name}]{collate}")
         created.append(name)
         if script:
             conn = pyodbc.connect(
