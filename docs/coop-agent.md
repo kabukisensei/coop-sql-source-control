@@ -9,6 +9,9 @@ coop-agent calls standalone tools by shelling out and reading JSON, the way its
   Success is `{"ok": true, "command": …}`; a problem the user must fix is
   `{"ok": false, "error": {"kind": "config" | "connect" | "read" | "locks" | …, "message": …}}`
   with exit code 2. The message is written for a person and says what to do.
+- `status` says whether its comparison was complete: `completeness.complete`, with
+  typed `completeness.reasons` when it was not (see below). An empty `changes` list
+  alone does not mean the repo matches the database.
 - No command prompts, so nothing hangs under the agent.
 - No password, token or connection string appears in any output. Target
   summaries carry only name, kind, server, database, sign-in mode and source.
@@ -88,6 +91,7 @@ $ coop-sqlsc --json status --target dev
   "command": "status",
   "target": {"name": "dev", "kind": "azure_sql", "server": "…", "database": "Sales", "auth": "entra", "source": "coop project.yml"},
   "folder": "C:\\work\\sales\\database",
+  "completeness": {"complete": true, "reasons": []},
   "summary": {"new": 1, "changed": 0, "deleted": 0},
   "sides": {"to_commit": 1, "to_get": 0, "conflicts": 0, "unknown_side": 0},
   "user": "ada@example.com",
@@ -107,6 +111,17 @@ leaves `repo` and `both` objects alone and lists them under `held_back`;
 edited on the other is `both`, never a plain deletion. `checkin` keeps its
 `held_back` objects checked out and answers `ok: false`. `--force` on either command overrides
 that, so only pass it when the person has chosen a side.
+
+`completeness` says whether everything in scope was compared, apart from what
+`changes` lists. When `complete` is false, `reasons` has one entry for each gap,
+each with a `kind` and a `detail` written for a person: `catalog_facet_unread`
+(`type`, and `paths` of the files held back, possibly none), `object_unread`
+(`object`, `type`, `schema`, `name`, `path`, and `tracked`: whether the repo has
+a file for it), `merge_conflict` (`object`, `type`, `schema`, `name`, `path`) and
+`migration_history_unknown`. Read this field rather than the warnings: report
+"incomplete" instead of "matches" when it is false, and still show the changes
+that were found. A plain `status` exits 0 either way; `status --exit-code` exits
+1 when anything differs and 3 when nothing does but the comparison was incomplete.
 
 `user` is who sqlsc ran as (git `user.email`, or `--as`); `locked_by` names
 who has an object checked out and `mine` is true when that is this user, so

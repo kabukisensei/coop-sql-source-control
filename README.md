@@ -67,7 +67,7 @@ options uses the contract's `sql_targets` (dev, test, prod) as they are.
 | `sqlsc init` | Links the repo to a database by writing `sqlsc.yml`; `--schema NAME` and `--exclude-schema NAME` (each repeatable) write the schema filter (see *Schemas*); `--layout schema\|type` picks the file layout (see *Repo layout*; default: what the folder already holds, `schema` for an empty one); `--sqlproj` also writes the SQL project (see *Compile check*) |
 | `sqlsc sqlproj` | Writes a SQL project over the scripts folder so `dotnet build` compiles the repo (see *Compile check*); `--name`, `--force` |
 | `sqlsc targets` | Lists the databases the repo can talk to |
-| `sqlsc status` | Lists objects that are new, changed or deleted in the database compared with the repo, plus object files written but not committed yet (from `script`, `data add` or an applied edit), which side changed (see *Which side changed*) and who has each checked out (`mine` in `--json`); `--exit-code` exits 1 when anything differs |
+| `sqlsc status` | Lists objects that are new, changed or deleted in the database compared with the repo, plus object files written but not committed yet (from `script`, `data add` or an applied edit), which side changed (see *Which side changed*) and who has each checked out (`mine` in `--json`); `--exit-code` exits 1 when anything differs, and 3 when nothing does but the comparison was incomplete (see *Drift and permissions*) |
 | `sqlsc diff [objects…]` | Shows the text differences, for everything or the objects named (`dbo.Customer`, `Customer`) |
 | `sqlsc script [objects…]` | Writes new and changed objects into the repo and removes files for dropped ones; `--dry-run` shows what it would do |
 | `sqlsc commit [objects…] -m "…"` | Does what `script` does, then commits exactly those files (nothing else you have staged), plus object files that already match the database but are not committed yet (from `script`, `data add`, or an edit applied with `get-latest`) and `sqlsc.yml`, `.gitattributes`, `.gitignore` and the scripts folder's `.editorconfig` while they are new or changed; objects the repo changed since your last sync are left for `get-latest` unless `--force`; `--push` pushes the branch; `--prepared-by TEXT` (or an `<agent>:<person>` `--as` name) adds a `Prepared-by:` trailer naming the agent that prepared the change (see *Who prepared a change*). It fast-forwards the branch onto its upstream first and stops on a detached HEAD, a merge in progress, unresolved conflicts or a missing git identity (see *Working as a team*); `--no-pull` skips the pull |
@@ -457,8 +457,25 @@ such a change as *Database* in `status`, holds it back from `get-latest`, and
 `sqlsc status --exit-code` reports it from a pipeline
 ([docs/ci/github-drift.yml](docs/ci/github-drift.yml) runs it nightly against one
 target, read only, and fails when anything differs); the edit guard stops a live
-edit of a checked-out object where the platform has DDL triggers. None of that
-replaces permissions. The arrangement that works:
+edit of a checked-out object where the platform has DDL triggers.
+
+`status` calls the two a match only when it compared everything in scope. What it
+had to leave out is listed in `--json` under `completeness`, as
+`{"complete": false, "reasons": [...]}` with one reason for each gap, whatever
+`changes` holds. A reason's `kind` is `catalog_facet_unread` (a catalog read failed,
+so a whole object `type` is out; `paths` are its held files, possibly none),
+`object_unread` (the database lists the object but did not give it; `tracked` says
+whether the repo has a file for it), `merge_conflict` (the object's file has conflict
+markers) or `migration_history_unknown` (the repo has migration scripts and
+`sqlsc.Migration` could not be read); each has a `detail` for a person. The text
+summary then says the comparison is incomplete instead of reporting a match, and
+still lists the differences it did find. With `--exit-code`, differences exit 1
+whether or not the comparison was complete, and an incomplete comparison that
+found none exits 3, so a drift job never passes on a comparison that was not made;
+without `--exit-code` the exit code stays 0. A schema that `sqlsc.yml` leaves out
+and an object type the platform cannot hold are out of scope, not gaps.
+
+None of that replaces permissions. The arrangement that works:
 
 | Database | Who can change objects | How changes arrive |
 | --- | --- | --- |

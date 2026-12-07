@@ -343,3 +343,239 @@ def test_a_dropped_table_still_removes_its_static_data(repo):
     assert ("[dbo].[T]", "data", DELETED) in [(c["object"], c["type"], c["action"]) for c in status["changes"]]
     assert run(repo, "script").exit_code == 0
     assert not data_file(repo).exists()
+
+
+# --- status says when the comparison was incomplete (#109) -----------------------------------
+#
+# What is held out of the comparison leaves `changes` empty, and an empty `changes` used
+# to read as "the repo matches the database" with exit 0 from `status --exit-code`.
+
+MATCH = "The repo matches the database"
+COMPLETE = {"complete": True, "reasons": []}
+EXIT_INCOMPLETE = 3
+
+
+def with_view(rows: dict, name: str, definition: str | None, schema: str = "dbo") -> dict:
+    """One more view in the catalog (object id 3); a None definition is one the database keeps to itself."""
+    return {
+        **rows,
+        catalog.OBJECTS_SQL: [*rows[catalog.OBJECTS_SQL], (3, schema, name, "V")],
+        catalog.MODULES_SQL: [*rows[catalog.MODULES_SQL], (3, definition, True, True)],
+    }
+
+
+def strict_status(repo: Repo) -> tuple[int, str, dict]:
+    """`status --exit-code` as text and as JSON, which must exit alike: (exit code, text, JSON document)."""
+    text = run(repo, "status", "--exit-code")
+    as_json = run(repo, "--json", "status", "--exit-code")
+    assert text.exit_code == as_json.exit_code, (text.output, as_json.output)
+    return text.exit_code, text.output, json.loads(as_json.output)
+
+
+def fail_catalog_reads(repo: Repo, monkeypatch, *statements: str) -> None:
+    monkeypatch.setattr(
+        cli_mod,
+        "read_database",
+        lambda conn, target: catalog.read_database(fake_connection(repo.rows, set(statements)), target),
+    )
+
+
+def add_migration_script(repo: Repo) -> None:
+    folder = repo / "database" / "Migrations"
+    folder.mkdir()
+    (folder / "001_backfill.sql").write_text("UPDATE dbo.T SET Id = Id;\nGO\n", encoding="utf-8")
+
+
+def unreadable_history(conn):
+    raise RuntimeError("SELECT denied on sqlsc.Migration")
+
+
+def kinds(status: dict) -> list[str]:
+    return [reason["kind"] for reason in status["completeness"]["reasons"]]
+
+
+def test_a_true_match_is_complete_and_exits_0(repo):
+    code, text, status = strict_status(repo)
+    assert code == 0
+    assert MATCH in text and "incomplete" not in text
+    assert status["changes"] == [] and status["completeness"] == COMPLETE
+
+
+def test_verified_drift_is_complete_and_exits_1(repo):
+    repo.rows = with_view(HEALTHY, "vNew", "CREATE VIEW dbo.vNew AS SELECT 1 AS One")
+    code, text, status = strict_status(repo)
+    assert code == 1
+    assert "vNew" in text and MATCH not in text and "incomplete" not in text
+    assert [c["object"] for c in status["changes"]] == ["[dbo].[vNew]"]
+    assert status["completeness"] == COMPLETE
+
+
+@pytest.mark.parametrize("how", ["null", "missing"])
+def test_an_unread_tracked_object_is_incomplete_not_a_match(repo, how):
+    repo.rows = without_view_definition(HEALTHY, how)
+    code, text, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE
+    assert "incomplete" in text and MATCH not in text
+    assert status["ok"] is True and status["changes"] == []
+    assert status["unread"] == ["Views/dbo.vT.sql"]
+    assert status["completeness"]["complete"] is False
+    (reason,) = status["completeness"]["reasons"]
+    assert (reason["kind"], reason["object"], reason["type"]) == ("object_unread", "[dbo].[vT]", "view")
+    assert (reason["path"], reason["tracked"]) == ("Views/dbo.vT.sql", True)
+    assert "[dbo].[vT]" in reason["detail"]
+
+
+def test_an_unread_object_the_repo_does_not_have_is_incomplete_too(repo):
+    """No file is held for it, so `unread` (the held files) stays empty: before #109
+    only a warning's text told this run from a match."""
+    repo.rows = with_view(HEALTHY, "vHidden", None)
+    code, text, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE
+    assert "incomplete" in text and MATCH not in text
+    assert status["changes"] == [] and status["unread"] == []
+    assert status["completeness"]["complete"] is False
+    (reason,) = status["completeness"]["reasons"]
+    assert (reason["kind"], reason["object"]) == ("object_unread", "[dbo].[vHidden]")
+    assert (reason["path"], reason["tracked"]) == ("Views/dbo.vHidden.sql", False)
+    assert not (repo / "database" / "Views" / "dbo.vHidden.sql").exists()
+
+
+def test_unreadable_static_data_is_incomplete(repo):
+    repo.data_keys = []
+    code, text, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE and "incomplete" in text and MATCH not in text
+    (reason,) = status["completeness"]["reasons"]
+    assert (reason["kind"], reason["type"], reason["path"]) == ("object_unread", "data", "Data/dbo.T.sql")
+
+
+def test_a_skipped_facet_is_incomplete_and_names_the_held_files(repo, monkeypatch):
+    fail_catalog_reads(repo, monkeypatch, catalog.INDEXES_SQL)
+    code, text, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE
+    assert "incomplete" in text and MATCH not in text
+    assert status["changes"] == [] and status["unread"] == ["Tables/dbo.T.sql"]
+    (reason,) = status["completeness"]["reasons"]
+    assert (reason["kind"], reason["type"], reason["paths"]) == ("catalog_facet_unread", "table", ["Tables/dbo.T.sql"])
+    assert "indexes" in reason["detail"]
+
+
+def test_a_skipped_facet_with_no_local_file_is_incomplete(repo, monkeypatch):
+    """The repo dropped the schema and the database still has it: a real difference,
+    which a failed schema read hides without holding any file."""
+    repo.git("rm", "-q", "database/Security/Schemas/sales.sql")
+    repo.git("commit", "-q", "-m", "Drop the sales schema")
+    code, _, status = strict_status(repo)
+    assert code == 1 and [c["object"] for c in status["changes"]] == ["[sales]"]
+
+    fail_catalog_reads(repo, monkeypatch, catalog.SCHEMAS_SQL)
+    code, text, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE
+    assert "incomplete" in text and MATCH not in text
+    assert status["changes"] == [] and status["unread"] == []
+    (reason,) = status["completeness"]["reasons"]
+    assert (reason["kind"], reason["type"], reason["paths"]) == ("catalog_facet_unread", "schema", [])
+    assert "schemas" in reason["detail"]
+
+
+def test_a_merge_conflict_is_incomplete(repo):
+    view_file(repo).write_text(
+        "CREATE VIEW dbo.vT AS\n<<<<<<< HEAD\nSELECT Id FROM dbo.T\n=======\nSELECT 1 AS Id\n>>>>>>> theirs\nGO\n",
+        encoding="utf-8",
+    )
+    code, text, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE
+    assert "incomplete" in text and MATCH not in text
+    assert status["changes"] == [] and status["conflicted"] == ["Views/dbo.vT.sql"]
+    (reason,) = status["completeness"]["reasons"]
+    assert (reason["kind"], reason["object"], reason["path"]) == ("merge_conflict", "[dbo].[vT]", "Views/dbo.vT.sql")
+
+
+def test_an_unknown_migration_history_is_incomplete_when_the_repo_has_scripts(repo, monkeypatch):
+    add_migration_script(repo)
+    # Read: the script is known to be pending, which is a difference, not a gap.
+    code, _, status = strict_status(repo)
+    assert code == 1 and status["completeness"] == COMPLETE
+    assert len(status["migrations"]["pending"]) == 1
+
+    monkeypatch.setattr(cli_mod.migrations_mod, "read_applied", unreadable_history)
+    code, text, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE
+    assert "incomplete" in text and MATCH not in text
+    assert status["migrations"]["pending"] == [] and status["migrations"]["history_unknown"] is True
+    (reason,) = status["completeness"]["reasons"]
+    assert reason["kind"] == "migration_history_unknown" and "SELECT denied" in reason["detail"]
+
+
+def test_a_history_nothing_needs_is_not_read_and_not_missed(repo, monkeypatch):
+    monkeypatch.setattr(cli_mod.migrations_mod, "read_applied", unreadable_history)
+    code, text, status = strict_status(repo)  # no Migrations/ scripts: nothing to know
+    assert code == 0 and MATCH in text and status["completeness"] == COMPLETE
+
+
+def test_incomplete_with_differences_shows_both_and_exits_1(repo):
+    """Confirmed drift keeps exit 1; the gaps ride along in `completeness` and in the text."""
+    repo.rows = with_view(without_view_definition(HEALTHY, "null"), "vNew", "CREATE VIEW dbo.vNew AS SELECT 1 AS One")
+    code, text, status = strict_status(repo)
+    assert code == 1
+    assert "vNew" in text and "1 new" in text and "incomplete" in text and MATCH not in text
+    assert [(c["object"], c["action"]) for c in status["changes"]] == [("[dbo].[vNew]", "new")]
+    assert status["summary"] == {"new": 1, "changed": 0, "deleted": 0}
+    assert status["completeness"]["complete"] is False and kinds(status) == ["object_unread"]
+
+
+def test_every_gap_gets_its_own_typed_reason(repo, monkeypatch):
+    add_migration_script(repo)
+    monkeypatch.setattr(cli_mod.migrations_mod, "read_applied", unreadable_history)
+    fail_catalog_reads(repo, monkeypatch, catalog.KEYS_SQL)
+    repo.rows = with_view(HEALTHY, "vHidden", None)
+    view_file(repo).write_text("<<<<<<< HEAD\nCREATE VIEW dbo.vT AS SELECT 1 AS Id\n=======\n>>>>>>> theirs\n")
+    code, _, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE
+    assert sorted(kinds(status)) == [
+        "catalog_facet_unread",
+        "merge_conflict",
+        "migration_history_unknown",
+        "object_unread",
+    ]
+
+
+def test_without_exit_code_an_incomplete_status_still_exits_0(repo):
+    """--exit-code is the strict check; a plain status (what the SSMS add-in and coop-agent
+    run) keeps answering exit 0 and `ok: true`, with the gap in `completeness`."""
+    repo.rows = without_view_definition(HEALTHY, "null")
+    result = run(repo, "--json", "status")
+    assert result.exit_code == 0, result.output
+    status = json.loads(result.output)
+    assert status["ok"] is True and status["completeness"]["complete"] is False
+    text = run(repo, "status")
+    assert text.exit_code == 0 and "incomplete" in text.output and MATCH not in text.output
+
+
+def test_an_excluded_schema_is_not_a_gap(repo):
+    """What sqlsc.yml leaves out was never to be compared: an unreadable view there is no unread result."""
+    hidden = with_view(HEALTHY, "vS", None, schema="sales")
+    repo.rows = hidden
+    assert strict_status(repo)[0] == EXIT_INCOMPLETE  # in scope, it is one
+
+    config = repo / "sqlsc.yml"
+    config.write_text(config.read_text(encoding="utf-8") + "exclude_schemas: [sales]\n", encoding="utf-8")
+    code, text, status = strict_status(repo)
+    assert code == 0 and MATCH in text and "incomplete" not in text
+    assert status["changes"] == [] and status["completeness"] == COMPLETE
+
+
+def test_what_the_platform_cannot_hold_is_not_a_gap(repo, monkeypatch):
+    """A Lakehouse endpoint scripts no tables and keeps no sqlsc.Migration: a failed
+    table facet and migration scripts it skips are not unread results there."""
+    config = repo / "sqlsc.yml"
+    config.write_text(
+        config.read_text(encoding="utf-8").replace("kind: sql_server", "kind: fabric_lakehouse"), encoding="utf-8"
+    )
+    add_migration_script(repo)
+    monkeypatch.setattr(cli_mod.migrations_mod, "read_applied", unreadable_history)
+    fail_catalog_reads(repo, monkeypatch, catalog.COLLATION_SQL)
+    code, text, status = strict_status(repo)
+    assert code == 0 and MATCH in text and "incomplete" not in text
+    assert status["changes"] == [] and status["completeness"] == COMPLETE
+    assert any("tables are not scripted" in w for w in status["warnings"])
+    assert any("Migration scripts are skipped" in w for w in status["warnings"])
