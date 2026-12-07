@@ -119,7 +119,8 @@ each with a `kind` and a `detail` written for a person: `catalog_facet_unread`
 none; one entry for each failed read, so two can share a `type` and its `paths`),
 `object_unread` (`object`, `type`, `schema`, `name`, `path`, and `tracked`: whether
 the repo has a file for it), `merge_conflict` (`object`, `type`, `schema`, `name`,
-`path`) and
+`path`; the file has conflict markers and is in `conflicted`, or it has none and git
+still lists it under `git.unmerged`) and
 `migration_history_unknown`. Read this field rather than the warnings: report
 "incomplete" instead of "matches" when it is false, and still show the changes
 that were found. A plain `status` exits 0 either way; `status --exit-code` exits

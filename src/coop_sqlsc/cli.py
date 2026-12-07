@@ -81,7 +81,7 @@ EXIT_INCOMPLETE = 3
 # Why a comparison is incomplete, as `kind` under status's `completeness.reasons`.
 FACET_UNREAD = "catalog_facet_unread"  # a catalog read failed, so a whole object type is out (#50); one per read
 OBJECT_UNREAD = "object_unread"  # the database lists the object but did not give it (#77, #78)
-MERGE_CONFLICT = "merge_conflict"  # the object's file still has conflict markers
+MERGE_CONFLICT = "merge_conflict"  # the object's file has conflict markers, or git still lists it as unmerged
 HISTORY_UNKNOWN = "migration_history_unknown"  # the repo has scripts and sqlsc.Migration was not read (#31)
 
 
@@ -384,6 +384,7 @@ def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | 
     pending = state.pending_migrations()
     git_info, git_notes = _repo_notes(state.config)
     state.warnings += git_notes
+    state.warnings += _hold_unmerged(state, git_info["unmerged"] if git_info else [])
     emit(
         opts,
         {
@@ -708,6 +709,47 @@ def _repo_notes(cfg: config_mod.Config) -> tuple[dict[str, Any] | None, list[str
     except git_ops.GitError:
         return None, []
     return repo.to_json(), repo.warnings()
+
+
+def _hold_unmerged(state: State, unmerged: list[str]) -> list[str]:
+    """Calls the comparison incomplete for each object file in scope that git still lists
+    as unmerged and that carries no conflict markers (#109): a file changed on one side
+    of a merge and deleted on the other stays on disk whole, as one side has it, so it
+    can equal HEAD and the database while the merge is undecided. `unmerged` is relative
+    to the repository root. A file with markers has its reason already (see _read_state).
+    Adds to state.incomplete; returns the warnings."""
+    if not unmerged:
+        return []
+    try:
+        root = git_ops.repo_root(state.config.root)
+        prefix = state.scripts_dir.resolve().relative_to(root.resolve()).as_posix()
+    except (git_ops.GitError, ValueError):
+        return []
+    prefix = "" if prefix == "." else prefix + "/"
+    listed = {r["path"] for r in state.incomplete if r["kind"] == MERGE_CONFLICT}
+    warnings: list[str] = []
+    for path in unmerged:
+        rel = path[len(prefix) :]
+        if not path.startswith(prefix) or not layout_mod.object_file(rel):
+            continue
+        key = key_for_path(rel)
+        if key is None or not _tracks(state.target, key) or key in state.conflicted or relative_path(key) in listed:
+            continue
+        listed.add(relative_path(key))
+        state.incomplete.append(
+            {
+                "kind": MERGE_CONFLICT,
+                **_key_json(key),
+                "path": relative_path(key),
+                "detail": "git still lists its file as unmerged (an unresolved merge conflict without markers)",
+            }
+        )
+        warnings.append(
+            f"{relative_path(key)} is still unmerged in git (a conflict that leaves no markers, such as a file "
+            f"changed on one side and deleted on the other), so what {key.display} was compared with is not "
+            "settled. Resolve it (`git add` or `git rm` the file), then run again."
+        )
+    return warnings
 
 
 def _commit_changes(
@@ -1961,7 +2003,7 @@ def _incomplete_text(reasons: list[dict[str, Any]]) -> str:
     words = {
         FACET_UNREAD: "{} object type(s) not read",
         OBJECT_UNREAD: "{} object(s) not read",
-        MERGE_CONFLICT: "{} file(s) with merge conflict markers",
+        MERGE_CONFLICT: "{} file(s) with an unresolved merge conflict",
         HISTORY_UNKNOWN: "migration history not read",
     }
     counts = {kind: sum(1 for r in reasons if r["kind"] == kind) for kind in words}

@@ -510,6 +510,56 @@ def test_a_merge_conflict_is_incomplete(repo):
     assert (reason["kind"], reason["object"], reason["path"]) == ("merge_conflict", "[dbo].[vT]", "Views/dbo.vT.sql")
 
 
+def test_an_unmerged_file_without_markers_is_incomplete(repo):
+    """A modify/delete conflict: this branch changed dbo.vT, the merged branch deleted it.
+    Git leaves this branch's file on disk whole, with no markers, and lists the path as
+    unmerged. The file equals HEAD and the database, which used to read as a match."""
+    path = "database/Views/dbo.vT.sql"
+    repo.git("checkout", "-q", "-b", "theirs")
+    repo.git("rm", "-q", path)
+    repo.git("commit", "-q", "-m", "Drop vT")
+    repo.git("checkout", "-q", "-")
+    changed = (2, "CREATE VIEW dbo.vT AS SELECT Id, 1 AS One FROM dbo.T", True, True)
+    repo.rows = {**HEALTHY, catalog.MODULES_SQL: [changed]}
+    assert run(repo, "--json", "commit", "-m", "Change vT").exit_code == 0
+    assert strict_status(repo)[0] == 0  # the file, HEAD and the database agree
+
+    merge = subprocess.run(["git", "merge", "theirs"], cwd=repo.path, capture_output=True, text=True)
+    assert merge.returncode != 0 and "CONFLICT (modify/delete)" in merge.stdout
+    on_disk = view_file(repo).read_text(encoding="utf-8")
+    assert "1 AS One" in on_disk and "<<<<<<<" not in on_disk
+    assert repo.git("show", f"HEAD:{path}") == on_disk.strip()
+
+    code, text, status = strict_status(repo)
+    assert status["git"]["unmerged"] == [path]
+    assert code == EXIT_INCOMPLETE
+    assert "incomplete" in text and MATCH not in text
+    assert status["changes"] == [] and status["conflicted"] == [] and status["unread"] == []
+    assert status["completeness"]["complete"] is False
+    (reason,) = status["completeness"]["reasons"]
+    assert (reason["kind"], reason["object"], reason["path"]) == ("merge_conflict", "[dbo].[vT]", "Views/dbo.vT.sql")
+    assert "unmerged" in reason["detail"]
+    assert any("Views/dbo.vT.sql is still unmerged" in w for w in status["warnings"])
+
+    # Markers in a file git also lists as unmerged: one reason for the path, not two.
+    view_file(repo).write_text(
+        "CREATE VIEW dbo.vT AS\n<<<<<<< HEAD\nSELECT Id FROM dbo.T\n=======\nSELECT 1 AS Id\n>>>>>>> theirs\nGO\n",
+        encoding="utf-8",
+    )
+    code, _, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE and status["git"]["unmerged"] == [path]
+    assert status["conflicted"] == ["Views/dbo.vT.sql"]
+    (reason,) = status["completeness"]["reasons"]
+    assert (reason["kind"], reason["path"]) == ("merge_conflict", "Views/dbo.vT.sql")
+    assert "markers" in reason["detail"] and "unmerged" not in reason["detail"]
+
+    # Out of scope, the unmerged file is not part of the comparison, so it is no gap in it.
+    exclude_dbo(repo)
+    code, text, status = strict_status(repo)
+    assert status["git"]["unmerged"] == [path]
+    assert code == 0 and MATCH in text and status["completeness"] == COMPLETE
+
+
 def test_an_unknown_migration_history_is_incomplete_when_the_repo_has_scripts(repo, monkeypatch):
     add_migration_script(repo)
     # Read: the script is known to be pending, which is a difference, not a gap.
