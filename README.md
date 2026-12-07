@@ -475,7 +475,9 @@ differences from a complete one: a drift job never passes on a comparison that w
 not made, and never takes the differences listed for all of them. A migration script
 known to be pending counts as a difference, and exits 3 the same way next to a gap.
 Without `--exit-code` the exit code stays 0. A schema that `sqlsc.yml` leaves out
-and an object type the platform cannot hold are out of scope, not gaps.
+and an object type the platform cannot hold are out of scope, not gaps, and neither
+is a failed catalog read that concerns only those: a table read that fails while
+every table is in a left-out schema, with no table file in scope held for it.
 
 None of that replaces permissions. The arrangement that works:
 

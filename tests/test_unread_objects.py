@@ -590,6 +590,71 @@ def test_an_excluded_schema_is_not_a_gap(repo):
     assert status["changes"] == [] and status["completeness"] == COMPLETE
 
 
+def exclude_dbo(repo: Repo) -> None:
+    config = repo / "sqlsc.yml"
+    config.write_text(config.read_text(encoding="utf-8") + "exclude_schemas: [dbo]\n", encoding="utf-8")
+
+
+def test_a_failed_facet_for_an_excluded_schema_is_not_a_gap(repo, monkeypatch):
+    """The collation is read before the tables are listed, and only tables use it. With
+    dbo left out the one table, dbo.T, is out of scope: the failed read describes nothing
+    that is compared, and sales still is, in full."""
+    fail_catalog_reads(repo, monkeypatch, catalog.COLLATION_SQL)
+    code, _, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE and status["unread"] == ["Tables/dbo.T.sql"]  # in scope, it is a gap
+
+    exclude_dbo(repo)
+    code, text, status = strict_status(repo)
+    assert code == 0 and MATCH in text and "incomplete" not in text
+    assert status["changes"] == [] and status["unread"] == []
+    assert status["completeness"] == COMPLETE
+    assert not any("No table was compared" in w for w in status["warnings"])
+    assert any("Skipped collation" in w for w in status["warnings"]), "the failed read itself is still reported"
+
+
+def test_a_failed_facet_is_a_gap_for_a_table_still_in_scope(repo, monkeypatch):
+    """dbo is left out, but the database has a table in sales that the repo has no file
+    for: the failed collation read is about that one, and hides it."""
+    exclude_dbo(repo)
+    repo.rows = {
+        **HEALTHY,
+        catalog.OBJECTS_SQL: [*HEALTHY[catalog.OBJECTS_SQL], (3, "sales", "Order", "U")],
+        catalog.COLUMNS_SQL: [
+            *HEALTHY[catalog.COLUMNS_SQL],
+            (3, 1, "Id", "int", "sys", False, 4, 10, 0, False, False, False, None),
+        ],
+    }
+    code, _, status = strict_status(repo)
+    assert code == 1 and [c["object"] for c in status["changes"]] == ["[sales].[Order]"]
+
+    fail_catalog_reads(repo, monkeypatch, catalog.COLLATION_SQL)
+    code, text, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE and "incomplete" in text and MATCH not in text
+    assert status["changes"] == [] and status["unread"] == []
+    (reason,) = status["completeness"]["reasons"]
+    assert (reason["kind"], reason["type"], reason["paths"]) == ("catalog_facet_unread", "table", [])
+    assert "collation" in reason["detail"]
+
+
+def test_a_failed_facet_is_a_gap_for_a_held_file_in_scope(repo, monkeypatch):
+    """dbo is left out and the database has no table in scope, but the repo has a table
+    file in sales. It is held for the failed read as before (#50), so it was not compared."""
+    exclude_dbo(repo)
+    (repo / "database" / "Tables" / "sales.Order.sql").write_text(
+        "CREATE TABLE [sales].[Order] (\n    [Id] INT NOT NULL\n);\nGO\n", encoding="utf-8"
+    )
+    code, _, status = strict_status(repo)
+    assert code == 1 and [c["object"] for c in status["changes"]] == ["[sales].[Order]"]
+
+    fail_catalog_reads(repo, monkeypatch, catalog.COLLATION_SQL)
+    code, text, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE and "incomplete" in text and MATCH not in text
+    assert status["changes"] == [] and status["unread"] == ["Tables/sales.Order.sql"]
+    (reason,) = status["completeness"]["reasons"]
+    assert (reason["kind"], reason["type"]) == ("catalog_facet_unread", "table")
+    assert reason["paths"] == ["Tables/sales.Order.sql"]
+
+
 def test_what_the_platform_cannot_hold_is_not_a_gap(repo, monkeypatch):
     """A Lakehouse endpoint scripts no tables and keeps no sqlsc.Migration: a failed
     table facet and migration scripts it skips are not unread results there."""

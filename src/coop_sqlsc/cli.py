@@ -1847,6 +1847,8 @@ def _hold_unread(
         if obj_type == "table" and not target.caps["tables"]:
             continue  # not scripted on this platform anyway
         keys = sorted((k for k in folder if k.type == obj_type), key=lambda k: k.sort_key)
+        if not keys and obj_type in result.unread_unused:
+            continue  # nothing of this type is in scope on either side: no gap (#109)
         for key in keys:
             unread[key] = why
             folder.pop(key)

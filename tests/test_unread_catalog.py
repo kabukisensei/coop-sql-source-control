@@ -106,6 +106,26 @@ def test_a_genuinely_empty_index_read_still_records_the_removal():
     assert any("CREATE NONCLUSTERED INDEX IX_T" in s for s in statements)
 
 
+def test_a_failed_collation_read_with_no_table_in_scope_is_marked_unused():
+    """#109: the collation is read before the tables are listed. With the only table in a
+    schema sqlsc.yml leaves out, the failed read described nothing that is compared."""
+    failing = {catalog.COLLATION_SQL}
+    in_scope = catalog.read_database(fake_connection(HEALTHY, failing), TARGET)
+    assert list(in_scope.unread) == ["table"] and in_scope.unread_unused == set()
+
+    without_dbo = Target(
+        name="dev", kind="sql_server", server="", database="Fixture", auth="entra", ignore_schemas=frozenset({"dbo"})
+    )
+    result = catalog.read_database(fake_connection(HEALTHY, failing), without_dbo)
+    assert list(result.unread) == ["table"], "a table file in scope is still held for it (#50)"
+    assert result.unread_unused == {"table"}
+    assert SCHEMA in result.objects
+
+    # A failed schema read is never unused: it is the list of schemas itself.
+    result = catalog.read_database(fake_connection(HEALTHY, {catalog.SCHEMAS_SQL}), without_dbo)
+    assert list(result.unread) == ["schema"] and result.unread_unused == set()
+
+
 # --- through the CLI: nothing written, nothing deleted, nothing planned --------------
 
 

@@ -173,6 +173,10 @@ class CatalogResult:
     # is in `objects`: a partial table scripted as the whole would later lose its
     # index to a commit, and a deploy would then drop it from a healthy database.
     unread: dict[str, str] = field(default_factory=dict)
+    # Types in `unread` that the database has no object of in scope (#109): the failed
+    # read described nothing that is compared. The collation is read before the tables
+    # are listed, so it can fail with every table in a schema sqlsc.yml leaves out.
+    unread_unused: set[str] = field(default_factory=set)
     # Single objects the catalog lists but whose definition did not come back (#77):
     # a NULL definition (WITH ENCRYPTION, or a login without VIEW DEFINITION on it) or
     # no definition row at all. The object exists, so it is unknown, not dropped.
@@ -263,6 +267,10 @@ def read_database(conn: Any, target: Target) -> CatalogResult:
     for obj_type in result.unread:
         for key in [k for k in result.objects if k.type == obj_type]:
             del result.objects[key]
+    # The object list was read in full, so no table in scope is a fact, and then no
+    # table facet was needed. A failed schema read is different: it is the list.
+    if "table" in result.unread and not tables:
+        result.unread_unused.add("table")
     return result
 
 
