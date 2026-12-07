@@ -459,6 +459,26 @@ def test_a_skipped_facet_is_incomplete_and_names_the_held_files(repo, monkeypatc
     assert "indexes" in reason["detail"]
 
 
+def test_two_failed_facets_both_appear_and_the_table_is_held_once(repo, monkeypatch):
+    """Keys and indexes fail in the same read: each is its own reason, in the order they
+    failed, and dbo.T is still one held file under one warning."""
+    fail_catalog_reads(repo, monkeypatch, catalog.KEYS_SQL, catalog.INDEXES_SQL)
+    code, text, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE and "incomplete" in text and MATCH not in text
+    assert status["changes"] == [] and status["unread"] == ["Tables/dbo.T.sql"]
+    reasons = status["completeness"]["reasons"]
+    assert len(reasons) == 2, "the second failed read must not be lost"
+    assert [(r["kind"], r["type"], r["facet"]) for r in reasons] == [
+        ("catalog_facet_unread", "table", "keys"),
+        ("catalog_facet_unread", "table", "indexes"),
+    ]
+    assert [r["paths"] for r in reasons] == [["Tables/dbo.T.sql"], ["Tables/dbo.T.sql"]]
+    assert "keys could not be read" in reasons[0]["detail"]
+    assert "indexes could not be read" in reasons[1]["detail"]
+    assert len([w for w in status["warnings"] if "No table was compared" in w]) == 1
+    assert cli_mod._incomplete_text(reasons) == "1 object type(s) not read", "two reads, one type"
+
+
 def test_a_skipped_facet_with_no_local_file_is_incomplete(repo, monkeypatch):
     """The repo dropped the schema and the database still has it: a real difference,
     which a failed schema read hides without holding any file."""

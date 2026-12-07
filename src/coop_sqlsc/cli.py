@@ -79,7 +79,7 @@ ACTION_WORDS = {NEW: "New", CHANGED: "Changed", DELETED: "Deleted"}
 # it found differences too, since 1 says that what differs is all of it.
 EXIT_INCOMPLETE = 3
 # Why a comparison is incomplete, as `kind` under status's `completeness.reasons`.
-FACET_UNREAD = "catalog_facet_unread"  # a catalog read failed, so a whole object type is out (#50)
+FACET_UNREAD = "catalog_facet_unread"  # a catalog read failed, so a whole object type is out (#50); one per read
 OBJECT_UNREAD = "object_unread"  # the database lists the object but did not give it (#77, #78)
 MERGE_CONFLICT = "merge_conflict"  # the object's file still has conflict markers
 HISTORY_UNKNOWN = "migration_history_unknown"  # the repo has scripts and sqlsc.Migration was not read (#31)
@@ -1839,8 +1839,9 @@ def _hold_unread(
     script/commit would write that deletion into the repo (#50, #77, #78). Moves the
     held files' keys from `folder` into `unread`; returns the warnings. `again`: a
     second read in the same run (after migration scripts or an update), which only
-    reports what was not held already. `reasons` collects one entry for each type and
-    each object left out, with or without a file (#109; see State.incomplete)."""
+    reports what was not held already. `reasons` collects one entry for each failed
+    read of a type and each object left out, with or without a file (#109; see
+    State.incomplete)."""
     warnings: list[str] = []
     # A type the catalog read came back incomplete for (#50).
     for obj_type, why in result.unread.items():
@@ -1853,8 +1854,11 @@ def _hold_unread(
             unread[key] = why
             folder.pop(key)
         if reasons is not None:
-            reasons.append(
-                {"kind": FACET_UNREAD, "type": obj_type, "paths": [relative_path(k) for k in keys], "detail": why}
+            # One reason for each read that failed; the files are held once, whatever the count.
+            paths = [relative_path(k) for k in keys]
+            reasons.extend(
+                {"kind": FACET_UNREAD, "type": obj_type, "facet": facet, "paths": paths, "detail": detail}
+                for facet, detail in result.unread_facets[obj_type]
             )
         if again and not keys:
             continue
@@ -1961,6 +1965,8 @@ def _incomplete_text(reasons: list[dict[str, Any]]) -> str:
         HISTORY_UNKNOWN: "migration history not read",
     }
     counts = {kind: sum(1 for r in reasons if r["kind"] == kind) for kind in words}
+    # Two failed reads of one type are two reasons and still one type left out.
+    counts[FACET_UNREAD] = len({r["type"] for r in reasons if r["kind"] == FACET_UNREAD})
     return ", ".join(text.format(counts[kind]) for kind, text in words.items() if counts[kind])
 
 

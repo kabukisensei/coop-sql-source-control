@@ -94,6 +94,20 @@ def test_a_failed_facet_read_holds_the_type_back(facet):
     assert any("Skipped" in w for w in result.warnings)
 
 
+def test_two_failed_facets_of_one_type_are_both_kept():
+    """#109: `unread` holds the type once, under the first reason; `unread_facets` keeps
+    every read that failed, so the second failure is not lost."""
+    result = catalog.read_database(fake_connection(HEALTHY, {catalog.KEYS_SQL, catalog.INDEXES_SQL}), TARGET)
+    assert list(result.unread) == ["table"] and "keys could not be read" in result.unread["table"]
+    assert [facet for facet, _ in result.unread_facets["table"]] == ["keys", "indexes"]
+    assert [why.split(" could not be read")[0] for _, why in result.unread_facets["table"]] == ["keys", "indexes"]
+    assert TABLE not in result.objects and VIEW in result.objects
+
+    one = catalog.read_database(fake_connection(HEALTHY, {catalog.SCHEMAS_SQL}), TARGET)
+    assert one.unread_facets == {"schema": [("schemas", one.unread["schema"])]}
+    assert catalog.read_database(fake_connection(HEALTHY), TARGET).unread_facets == {}
+
+
 def test_a_genuinely_empty_index_read_still_records_the_removal():
     rows = {**HEALTHY, catalog.INDEXES_SQL: []}
     result = catalog.read_database(fake_connection(rows), TARGET)

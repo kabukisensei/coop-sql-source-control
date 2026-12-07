@@ -173,6 +173,10 @@ class CatalogResult:
     # is in `objects`: a partial table scripted as the whole would later lose its
     # index to a commit, and a deploy would then drop it from a healthy database.
     unread: dict[str, str] = field(default_factory=dict)
+    # Every facet read that failed, in the order they failed (#109): `unread` holds a
+    # type once, under the first reason, and two facets of one type can fail in the same
+    # read (keys and indexes, say). {type: [(facet, why), ...]}, the same types as `unread`.
+    unread_facets: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     # Types in `unread` that the database has no object of in scope (#109): the failed
     # read described nothing that is compared. The collation is read before the tables
     # are listed, so it can fail with every table in a schema sqlsc.yml leaves out.
@@ -199,6 +203,7 @@ def read_database(conn: Any, target: Target) -> CatalogResult:
             why = f"{what} could not be read from {target.label} ({_first_line(exc)})"
             for obj_type in _FACET_TYPES.get(what, ()):
                 result.unread.setdefault(obj_type, why)
+                result.unread_facets.setdefault(obj_type, []).append((what, why))
             result.warnings.append(f"Skipped {what}: {target.label} did not answer ({_first_line(exc)}).")
             return []
 

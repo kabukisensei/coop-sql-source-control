@@ -115,9 +115,11 @@ that, so only pass it when the person has chosen a side.
 `completeness` says whether everything in scope was compared, apart from what
 `changes` lists. When `complete` is false, `reasons` has one entry for each gap,
 each with a `kind` and a `detail` written for a person: `catalog_facet_unread`
-(`type`, and `paths` of the files held back, possibly none), `object_unread`
-(`object`, `type`, `schema`, `name`, `path`, and `tracked`: whether the repo has
-a file for it), `merge_conflict` (`object`, `type`, `schema`, `name`, `path`) and
+(`type`, the `facet` whose read failed, and `paths` of the files held back, possibly
+none; one entry for each failed read, so two can share a `type` and its `paths`),
+`object_unread` (`object`, `type`, `schema`, `name`, `path`, and `tracked`: whether
+the repo has a file for it), `merge_conflict` (`object`, `type`, `schema`, `name`,
+`path`) and
 `migration_history_unknown`. Read this field rather than the warnings: report
 "incomplete" instead of "matches" when it is false, and still show the changes
 that were found. A plain `status` exits 0 either way; `status --exit-code` exits

@@ -463,7 +463,9 @@ edit of a checked-out object where the platform has DDL triggers.
 had to leave out is listed in `--json` under `completeness`, as
 `{"complete": false, "reasons": [...]}` with one reason for each gap, whatever
 `changes` holds. A reason's `kind` is `catalog_facet_unread` (a catalog read failed,
-so a whole object `type` is out; `paths` are its held files, possibly none),
+so a whole object `type` is out; `facet` names the read, such as `keys` or `indexes`,
+and `paths` are the type's held files, possibly none; two reads that fail for one
+type are two reasons with the same `type` and `paths`),
 `object_unread` (the database lists the object but did not give it; `tracked` says
 whether the repo has a file for it), `merge_conflict` (the object's file has conflict
 markers) or `migration_history_unknown` (the repo has migration scripts and
