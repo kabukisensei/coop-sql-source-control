@@ -121,7 +121,8 @@ a file for it), `merge_conflict` (`object`, `type`, `schema`, `name`, `path`) an
 `migration_history_unknown`. Read this field rather than the warnings: report
 "incomplete" instead of "matches" when it is false, and still show the changes
 that were found. A plain `status` exits 0 either way; `status --exit-code` exits
-1 when anything differs and 3 when nothing does but the comparison was incomplete.
+3 when the comparison was incomplete, with or without changes, and 1 when it was
+complete and anything differs.
 
 `user` is who sqlsc ran as (git `user.email`, or `--as`); `locked_by` names
 who has an object checked out and `mine` is true when that is this user, so

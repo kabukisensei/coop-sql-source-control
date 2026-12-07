@@ -5,8 +5,8 @@ JSON document with `--json` for coop-agent, CI and the SSMS add-in. No command
 ever prompts, so all of them run unattended.
 
 Exit codes: 0 done, 1 differences found (only with --exit-code), 2 a problem the
-user has to fix (config, sign-in, connection), 3 no difference found but the
-comparison was incomplete (only with `status --exit-code`).
+user has to fix (config, sign-in, connection), 3 the comparison was incomplete,
+whether or not it found differences (only with `status --exit-code`).
 """
 
 from __future__ import annotations
@@ -74,9 +74,9 @@ err_console = Console(stderr=True, highlight=False)
 ACTION_STYLE = {NEW: "green", CHANGED: "yellow", DELETED: "red"}
 ACTION_WORDS = {NEW: "New", CHANGED: "Changed", DELETED: "Deleted"}
 
-# `status --exit-code` when it found no difference but could not compare everything in
-# scope (#109): not 0 (nothing says the two match), not 1 (no drift was confirmed) and
-# not 2 (the command itself worked).
+# `status --exit-code` when it could not compare everything in scope (#109): not 0
+# (nothing says the two match), not 2 (the command itself worked), and not 1 even when
+# it found differences too, since 1 says that what differs is all of it.
 EXIT_INCOMPLETE = 3
 # Why a comparison is incomplete, as `kind` under status's `completeness.reasons`.
 FACET_UNREAD = "catalog_facet_unread"  # a catalog read failed, so a whole object type is out (#50)
@@ -363,7 +363,7 @@ PREPARED_BY_OPTION = click.option(
 @click.option(
     "--exit-code",
     is_flag=True,
-    help="Exit 1 when anything differs, 3 when nothing does but the comparison was incomplete (for CI).",
+    help="Exit 1 when anything differs, 3 when the comparison was incomplete, differences or not (for CI).",
 )
 @AS_OPTION
 @click.pass_obj
@@ -448,10 +448,12 @@ def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | 
                 f"You have {len(mine)} object(s) checked out; [bold]sqlsc checkin[/] commits and releases them."
             )
         _print_warnings(state.warnings)
-    if exit_code and (changes or pending):
-        sys.exit(1)
+    # Incomplete first: with a gap in it, the differences found are not known to be all
+    # of them, so the run is not the confirmed drift that exit 1 stands for.
     if exit_code and state.incomplete:
         sys.exit(EXIT_INCOMPLETE)
+    if exit_code and (changes or pending):
+        sys.exit(1)
 
 
 @main.command()

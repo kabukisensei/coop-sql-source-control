@@ -512,14 +512,40 @@ def test_a_history_nothing_needs_is_not_read_and_not_missed(repo, monkeypatch):
     assert code == 0 and MATCH in text and status["completeness"] == COMPLETE
 
 
-def test_incomplete_with_differences_shows_both_and_exits_1(repo):
-    """Confirmed drift keeps exit 1; the gaps ride along in `completeness` and in the text."""
+def test_incomplete_with_differences_shows_both_and_exits_3(repo):
+    """An unread dbo.vT next to a readable new dbo.vNew: both are shown, and the exit code
+    is the incomplete one, not 1. Exit 1 is drift from a complete comparison; with a gap,
+    the differences listed are not known to be all of them."""
     repo.rows = with_view(without_view_definition(HEALTHY, "null"), "vNew", "CREATE VIEW dbo.vNew AS SELECT 1 AS One")
     code, text, status = strict_status(repo)
-    assert code == 1
+    assert code == EXIT_INCOMPLETE
     assert "vNew" in text and "1 new" in text and "incomplete" in text and MATCH not in text
     assert [(c["object"], c["action"]) for c in status["changes"]] == [("[dbo].[vNew]", "new")]
     assert status["summary"] == {"new": 1, "changed": 0, "deleted": 0}
+    assert status["completeness"]["complete"] is False and kinds(status) == ["object_unread"]
+    assert status["unread"] == ["Views/dbo.vT.sql"]
+    (reason,) = status["completeness"]["reasons"]
+    assert (reason["object"], reason["path"], reason["tracked"]) == ("[dbo].[vT]", "Views/dbo.vT.sql", True)
+
+    # Readable again, the same new view is confirmed drift: exit 1 from a complete comparison.
+    repo.rows = with_view(HEALTHY, "vNew", "CREATE VIEW dbo.vNew AS SELECT 1 AS One")
+    code, _, status = strict_status(repo)
+    assert code == 1 and status["completeness"] == COMPLETE
+
+
+def test_a_pending_migration_next_to_an_unread_object_exits_3(repo):
+    """A script known to be pending is a difference (exit 1 on its own); an unread
+    object beside it makes the run incomplete, and that is the exit code it gets."""
+    add_migration_script(repo)
+    code, _, status = strict_status(repo)
+    assert code == 1 and status["completeness"] == COMPLETE
+
+    repo.rows = without_view_definition(HEALTHY, "null")
+    code, text, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE
+    assert "incomplete" in text and "migration script(s) have not run" in text and MATCH not in text
+    assert status["changes"] == [] and len(status["migrations"]["pending"]) == 1
+    assert status["migrations"]["history_unknown"] is False
     assert status["completeness"]["complete"] is False and kinds(status) == ["object_unread"]
 
 
