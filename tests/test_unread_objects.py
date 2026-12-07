@@ -703,6 +703,7 @@ def test_a_failed_facet_is_a_gap_for_a_table_still_in_scope(repo, monkeypatch):
     assert status["changes"] == [] and status["unread"] == []
     (reason,) = status["completeness"]["reasons"]
     assert (reason["kind"], reason["type"], reason["paths"]) == ("catalog_facet_unread", "table", [])
+    assert reason["facet"] == "collation"
     assert "collation" in reason["detail"]
 
 
@@ -722,6 +723,7 @@ def test_a_failed_facet_is_a_gap_for_a_held_file_in_scope(repo, monkeypatch):
     assert status["changes"] == [] and status["unread"] == ["Tables/sales.Order.sql"]
     (reason,) = status["completeness"]["reasons"]
     assert (reason["kind"], reason["type"]) == ("catalog_facet_unread", "table")
+    assert reason["facet"] == "collation"
     assert reason["paths"] == ["Tables/sales.Order.sql"]
 
 
