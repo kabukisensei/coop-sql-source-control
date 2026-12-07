@@ -179,7 +179,8 @@ class CatalogResult:
     unread_facets: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     # Types in `unread` that the database has no object of in scope (#109): the failed
     # read described nothing that is compared. The collation is read before the tables
-    # are listed, so it can fail with every table in a schema sqlsc.yml leaves out.
+    # are listed, so it can fail with every table in a schema sqlsc.yml leaves out. Any
+    # type lands here when sqlsc.yml's filters leave no schema in scope at all.
     unread_unused: set[str] = field(default_factory=set)
     # Single objects the catalog lists but whose definition did not come back (#77):
     # a NULL definition (WITH ENCRYPTION, or a login without VIEW DEFINITION on it) or
@@ -276,6 +277,10 @@ def read_database(conn: Any, target: Target) -> CatalogResult:
     # table facet was needed. A failed schema read is different: it is the list.
     if "table" in result.unread and not tables:
         result.unread_unused.add("table")
+    # sqlsc.yml's `schemas`, each one also under `exclude_schemas` (which wins): no name
+    # can be in scope, so there the unread list of schemas had nothing to give either.
+    if target.include_schemas and target.include_schemas <= target.ignore_schemas:
+        result.unread_unused.update(result.unread)
     return result
 
 

@@ -675,6 +675,27 @@ def test_a_failed_facet_is_a_gap_for_a_held_file_in_scope(repo, monkeypatch):
     assert reason["paths"] == ["Tables/sales.Order.sql"]
 
 
+def test_a_failed_schema_read_is_not_a_gap_when_the_filters_leave_no_schema_in_scope(repo, monkeypatch):
+    """`schemas: [sales]` next to `exclude_schemas: [sales]`: the exclusion wins, so no
+    schema and no file can be in scope, and the failed list of schemas held nothing back."""
+    config = repo / "sqlsc.yml"
+    config.write_text(config.read_text(encoding="utf-8") + "schemas: [sales]\n", encoding="utf-8")
+    fail_catalog_reads(repo, monkeypatch, catalog.SCHEMAS_SQL)
+    code, _, status = strict_status(repo)
+    assert code == EXIT_INCOMPLETE and status["unread"] == ["Security/Schemas/sales.sql"]  # in scope, it is a gap
+    assert [(r["kind"], r["type"], r["facet"]) for r in status["completeness"]["reasons"]] == [
+        ("catalog_facet_unread", "schema", "schemas")
+    ]
+
+    config.write_text(config.read_text(encoding="utf-8") + "exclude_schemas: [sales]\n", encoding="utf-8")
+    code, text, status = strict_status(repo)
+    assert code == 0 and MATCH in text and "incomplete" not in text
+    assert status["changes"] == [] and status["unread"] == []
+    assert status["completeness"] == COMPLETE
+    assert not any("No schema was compared" in w for w in status["warnings"])
+    assert any("Skipped schemas" in w for w in status["warnings"]), "the failed read itself is still reported"
+
+
 def test_what_the_platform_cannot_hold_is_not_a_gap(repo, monkeypatch):
     """A Lakehouse endpoint scripts no tables and keeps no sqlsc.Migration: a failed
     table facet and migration scripts it skips are not unread results there."""

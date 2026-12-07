@@ -140,6 +140,33 @@ def test_a_failed_collation_read_with_no_table_in_scope_is_marked_unused():
     assert list(result.unread) == ["schema"] and result.unread_unused == set()
 
 
+def test_a_failed_read_is_unused_when_the_filters_leave_no_schema_in_scope():
+    """`schemas` with every name also under `exclude_schemas`: the exclusion wins, nothing
+    can be in scope, so a failed list of schemas had nothing to give. One name still in
+    scope, and it is the list again."""
+    failing = {catalog.SCHEMAS_SQL}
+
+    def target(include: set[str], ignore: set[str]) -> Target:
+        return Target(
+            name="dev",
+            kind="sql_server",
+            server="",
+            database="Fixture",
+            auth="entra",
+            include_schemas=frozenset(include),
+            ignore_schemas=frozenset(ignore),
+        )
+
+    result = catalog.read_database(fake_connection(HEALTHY, failing), target({"sales"}, {"sales"}))
+    assert list(result.unread) == ["schema"] and result.unread_unused == {"schema"}
+    assert result.objects == {}
+
+    result = catalog.read_database(fake_connection(HEALTHY, failing), target({"sales", "dbo"}, {"sales"}))
+    assert list(result.unread) == ["schema"] and result.unread_unused == set()
+    result = catalog.read_database(fake_connection(HEALTHY, failing), target({"sales"}, set()))
+    assert list(result.unread) == ["schema"] and result.unread_unused == set()
+
+
 # --- through the CLI: nothing written, nothing deleted, nothing planned --------------
 
 
