@@ -81,7 +81,7 @@ EXIT_INCOMPLETE = 3
 # Why a comparison is incomplete, as `kind` under status's `completeness.reasons`.
 FACET_UNREAD = "catalog_facet_unread"  # a catalog read failed, so a whole object type is out (#50); one per read
 OBJECT_UNREAD = "object_unread"  # the database lists the object but did not give it (#77, #78)
-MERGE_CONFLICT = "merge_conflict"  # the object's file has conflict markers, or git still lists it as unmerged
+MERGE_CONFLICT = "merge_conflict"  # an object's or migration's file has markers, or git still lists it unmerged
 HISTORY_UNKNOWN = "migration_history_unknown"  # the repo has scripts and sqlsc.Migration was not read (#31)
 
 
@@ -715,7 +715,8 @@ def _hold_unmerged(state: State, unmerged: list[str]) -> list[str]:
     """Calls the comparison incomplete for each object file in scope that git still lists
     as unmerged and that carries no conflict markers (#109): a file changed on one side
     of a merge and deleted on the other stays on disk whole, as one side has it, so it
-    can equal HEAD and the database while the merge is undecided. `unmerged` is relative
+    can equal HEAD and the database while the merge is undecided. A migration script under
+    Migrations/ counts the same way where scripts are tracked. `unmerged` is relative
     to the repository root. A file with markers has its reason already (see _read_state).
     Adds to state.incomplete; returns the warnings."""
     if not unmerged:
@@ -730,23 +731,39 @@ def _hold_unmerged(state: State, unmerged: list[str]) -> list[str]:
     warnings: list[str] = []
     for path in unmerged:
         rel = path[len(prefix) :]
-        if not path.startswith(prefix) or not layout_mod.object_file(rel):
+        if not path.startswith(prefix):
             continue
-        key = key_for_path(rel)
-        if key is None or not _tracks(state.target, key) or key in state.conflicted or relative_path(key) in listed:
+        folder, _, name = rel.rpartition("/")
+        if layout_mod.object_file(rel):
+            key = key_for_path(rel)
+            if key is None or not _tracks(state.target, key) or key in state.conflicted:
+                continue
+            file, compared = relative_path(key), f"what {key.display} was compared with"
+        elif (
+            state.target.caps["tables"]
+            and folder.lower() == migrations_mod.FOLDER.lower()
+            and name.lower().endswith(".sql")
+        ):
+            # A migration script (see migrations.from_files): status reports it pending or
+            # recorded as it stands on disk.
+            key = ObjectKey("migration", "", name[:-4])
+            file, compared = key.display, "the migration script status read"
+        else:
             continue
-        listed.add(relative_path(key))
+        if file in listed:
+            continue
+        listed.add(file)
         state.incomplete.append(
             {
                 "kind": MERGE_CONFLICT,
                 **_key_json(key),
-                "path": relative_path(key),
+                "path": file,
                 "detail": "git still lists its file as unmerged (an unresolved merge conflict without markers)",
             }
         )
         warnings.append(
-            f"{relative_path(key)} is still unmerged in git (a conflict that leaves no markers, such as a file "
-            f"changed on one side and deleted on the other), so what {key.display} was compared with is not "
+            f"{file} is still unmerged in git (a conflict that leaves no markers, such as a file "
+            f"changed on one side and deleted on the other), so {compared} is not "
             "settled. Resolve it (`git add` or `git rm` the file), then run again."
         )
     return warnings
@@ -1778,6 +1795,24 @@ def _read_state(opts: Opts, target_name: str | None, *, files: dict[str, str] | 
             f"{relative_path(key)} has unresolved merge conflict markers, so {key.display} was left out of the "
             "comparison. Resolve the conflict and `git add` the file, then run again."
         )
+    # A migration script with markers is not the repo's script either: status would call
+    # it pending or recorded as it stands. Where scripts are tracked at all (the history's
+    # condition), that is a gap in the comparison too.
+    if target.caps["tables"]:
+        for script in scripts:
+            if git_ops.has_conflict_markers(script.text):
+                incomplete.append(
+                    {
+                        "kind": MERGE_CONFLICT,
+                        **_key_json(script.key),
+                        "path": script.path,
+                        "detail": "its file has unresolved merge conflict markers",
+                    }
+                )
+                warnings.append(
+                    f"{script.path} has unresolved merge conflict markers, so the migration scripts were not "
+                    "compared as the repo will hold them. Resolve the conflict and `git add` the file, then run again."
+                )
     spinner = nullcontext() if opts.as_json else err_console.status(f"Reading {target.label} '{target.name}'…")
     try:
         with spinner:

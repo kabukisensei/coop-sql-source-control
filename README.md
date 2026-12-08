@@ -470,7 +470,8 @@ type are two reasons with the same `type` and `paths`),
 `object_unread` (the database lists the object but did not give it; `tracked` says
 whether the repo has a file for it), `merge_conflict` (the object's file has conflict
 markers, or git still lists it as unmerged with no markers in it, as after a file
-changed on one side of a merge and deleted on the other) or `migration_history_unknown` (the repo has migration scripts and
+changed on one side of a merge and deleted on the other; a script under `Migrations/` counts
+the same way, with `type` `migration`) or `migration_history_unknown` (the repo has migration scripts and
 `sqlsc.Migration` could not be read); each has a `detail` for a person. The text
 summary then says the comparison is incomplete instead of reporting a match, and
 still lists the differences it did find. With `--exit-code`, an incomplete

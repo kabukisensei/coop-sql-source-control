@@ -120,7 +120,8 @@ none; one entry for each failed read, so two can share a `type` and its `paths`)
 `object_unread` (`object`, `type`, `schema`, `name`, `path`, and `tracked`: whether
 the repo has a file for it), `merge_conflict` (`object`, `type`, `schema`, `name`,
 `path`; the file has conflict markers and is in `conflicted`, or it has none and git
-still lists it under `git.unmerged`) and
+still lists it under `git.unmerged`; for a migration script `type` is `migration`,
+`schema` is empty and `path` is under `Migrations/`, and it is not in `conflicted`) and
 `migration_history_unknown`. Read this field rather than the warnings: report
 "incomplete" instead of "matches" when it is false, and still show the changes
 that were found. A plain `status` exits 0 either way; `status --exit-code` exits
