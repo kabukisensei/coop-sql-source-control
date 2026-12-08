@@ -150,7 +150,9 @@ def read_folder(root: Path) -> list[Migration]:
     files: dict[str, str] = {}
     bad: list[str] = []
     for path in base.iterdir():
-        if not path.is_file():
+        # Only .sql files are scripts (see from_files). A Thumbs.db or .DS_Store beside
+        # them is not decoded, so it cannot stop a read as a file that is not UTF-8.
+        if not path.is_file() or path.suffix.lower() != ".sql":
             continue
         rel = f"{FOLDER}/{path.name}"
         try:

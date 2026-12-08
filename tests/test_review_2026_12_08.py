@@ -6,6 +6,8 @@
 2: a merge conflict in Migrations/ makes status incomplete. Only object files were
    checked for markers and against git's unmerged list, so a half-merged migration
    script read as a match (exit 0), or as complete drift (exit 1).
+3: Migrations/ is read for .sql files only. A Thumbs.db or .DS_Store beside the
+   scripts was decoded too and stopped status, diff and commit with an encoding error.
 """
 
 from __future__ import annotations
@@ -154,6 +156,32 @@ def test_a_clean_migration_folder_is_unchanged(repo, monkeypatch):  # noqa: F811
     write_migration(repo, CLEAN)
     code, _, status = strict_status(repo)  # pending: a difference from a complete comparison
     assert code == 1 and status["completeness"] == COMPLETE
+    record_migration(monkeypatch)
+    code, text, status = strict_status(repo)
+    assert code == 0 and MATCH in text and status["completeness"] == COMPLETE
+
+
+# --- 3: files in Migrations/ that are not .sql ---------------------------------------------
+
+# Bytes that are neither UTF-8 nor marked UTF-16, as a thumbnail cache or Finder file has.
+BINARY = b"\x00\x00\x00\x01Bud1\x00\x00\x10\x00\x81\xc3\x28\xfe\xff\x00"
+
+
+def test_read_folder_skips_files_in_migrations_that_are_not_sql(tmp_path):
+    folder = tmp_path / "Migrations"
+    folder.mkdir()
+    (folder / f"{MIGRATION}.sql").write_text(CLEAN, encoding="utf-8")
+    (folder / "002_upper.SQL").write_text("SELECT 2;\nGO\n", encoding="utf-8")
+    (folder / "Thumbs.db").write_bytes(BINARY)
+    (folder / ".DS_Store").write_bytes(BINARY)
+    (folder / "notes.txt").write_bytes(BINARY)
+    found = mig.read_folder(tmp_path)
+    assert [(m.id, m.text) for m in found] == [(MIGRATION, CLEAN), ("002_upper", "SELECT 2;\nGO\n")]
+
+
+def test_status_reads_past_a_binary_file_in_migrations(repo, monkeypatch):  # noqa: F811
+    write_migration(repo, CLEAN)
+    (repo / "database" / "Migrations" / "Thumbs.db").write_bytes(BINARY)
     record_migration(monkeypatch)
     code, text, status = strict_status(repo)
     assert code == 0 and MATCH in text and status["completeness"] == COMPLETE
