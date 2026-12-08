@@ -64,7 +64,7 @@ def test_a_long_max_value_with_a_line_break_is_one_nvarchar_max_expression():
 def test_a_long_varchar_value_with_a_control_character_is_one_varchar_max_expression():
     body = "A" * 4000 + "\t" + "B" * 4000
     line = _values_line(_data("varchar(max)", "varchar", "str", body))
-    assert "CAST('' AS varchar(max)) + '" + "A" * 4000 + "' + NCHAR(9) + '" + "B" * 4000 + "'" in line
+    assert "CAST('' AS varchar(max)) + '" + "A" * 4000 + "' + CHAR(9) + '" + "B" * 4000 + "'" in line
 
 
 def test_a_short_line_break_in_a_max_or_lob_column_still_starts_as_max():
@@ -75,7 +75,7 @@ def test_a_short_line_break_in_a_max_or_lob_column_still_starts_as_max():
     lob = _values_line(_data("ntext", "ntext", "nstr", "a\nb"))
     assert "CAST(N'' AS nvarchar(max)) + N'a' + NCHAR(10) + N'b'" in lob
     text = _values_line(_data("text", "text", "str", "a\nb"))
-    assert "CAST('' AS varchar(max)) + 'a' + NCHAR(10) + 'b'" in text
+    assert "CAST('' AS varchar(max)) + 'a' + CHAR(10) + 'b'" in text
 
 
 def test_a_value_over_the_non_max_limit_starts_as_max_even_when_the_column_is_not():
@@ -96,8 +96,10 @@ def test_short_and_single_piece_literals_stay_as_they_were():
     one = _data("nvarchar(max)", "nvarchar", "nstr", "A" * 6001)
     assert f"(1, N'{'A' * 6001}')" in one
     assert "CAST(N'' AS nvarchar(max))" not in one
-    # Under the varchar limit, and not a max column: the chain fits in 8,000.
+    # Under the varchar limit, and not a max column: the chain fits in 8,000 as long
+    # as the line break is CHAR(10). NCHAR(10) would make it nvarchar, cut at 4,000.
     fits = _data("varchar(100)", "varchar", "str", "A" * 3000 + "\n" + "B" * 3000)
+    assert "(1, '" + "A" * 3000 + "' + CHAR(10) + '" + "B" * 3000 + "')" in fits
     assert "CAST('' AS varchar(max))" not in fits
     exact = _data("nvarchar(4000)", "nvarchar", "nstr", "A" * 1999 + "\r\n" + "B" * 1999)
     assert "CAST(N'' AS nvarchar(max))" not in exact
