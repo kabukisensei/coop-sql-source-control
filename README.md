@@ -387,7 +387,9 @@ rows are inserted, differing ones updated, extra ones deleted, matched on the
 primary key (or the first unique constraint; a table with neither cannot be
 tracked). Identity values are kept with `IDENTITY_INSERT`. Values are written so
 that the same rows always give the same file: dates in ISO 8601, floats with all
-17 digits, line breaks inside a value as `NCHAR(13)`/`NCHAR(10)`. Comparisons
+17 digits, line breaks inside a value as `NCHAR(13)`/`NCHAR(10)` (`CHAR(13)`/
+`CHAR(10)` in a `varchar` or `char` column; a file written with `NCHAR` there
+by v1.0.21 or earlier still compares as unchanged). Comparisons
 are case-sensitive, so `'Ok'` changed to `'OK'` is a change. Computed and
 `rowversion` columns are left out, and `geography`, `geometry` and `sql_variant`
 columns cannot be tracked. Static data suits small tables; `sqlsc` warns above
@@ -469,7 +471,8 @@ type are two reasons with the same `type` and `paths`),
 `object_unread` (the database lists the object but did not give it; `tracked` says
 whether the repo has a file for it), `merge_conflict` (the object's file has conflict
 markers, or git still lists it as unmerged with no markers in it, as after a file
-changed on one side of a merge and deleted on the other) or `migration_history_unknown` (the repo has migration scripts and
+changed on one side of a merge and deleted on the other; a script under `Migrations/` counts
+the same way, with `type` `migration`) or `migration_history_unknown` (the repo has migration scripts and
 `sqlsc.Migration` could not be read); each has a `detail` for a person. The text
 summary then says the comparison is incomplete instead of reporting a match, and
 still lists the differences it did find. With `--exit-code`, an incomplete
