@@ -3,6 +3,9 @@
 1: a control character in a varchar/char static-data value is CHAR(n), not NCHAR(n).
    NCHAR(n) is nchar(1), which outranks varchar, so the `+` chain became non-max
    nvarchar and was cut at 4,000 characters before the CAST to varchar(8000).
+1b: a file written with NCHAR(n) in a varchar column (v1.0.21 and earlier) compares
+   as unchanged against the database scripting CHAR(n), so status does not show the
+   same rows as changed forever, and its sync record still names the side that moved.
 2: a merge conflict in Migrations/ makes status incomplete. Only object files were
    checked for markers and against git's unmerged list, so a half-merged migration
    script read as a match (exit 0), or as complete drift (exit 1).
@@ -17,15 +20,20 @@ from datetime import datetime
 
 from coop_sqlsc import cli as cli_mod
 from coop_sqlsc import migrations as mig
+from coop_sqlsc.compare import comparable, compare
 from coop_sqlsc.data import DataColumn, render
 from coop_sqlsc.objects import ObjectKey
+from coop_sqlsc.sync import DATABASE, REPO, SyncRecord, digest
 
 from .test_unread_objects import (
     COMPLETE,
+    DATA,
     EXIT_INCOMPLETE,
     MATCH,
     Repo,
+    data_file,
     repo,  # noqa: F401  (the faked database and git repo fixture)
+    run,
     strict_status,
 )
 
@@ -73,6 +81,129 @@ def test_an_nvarchar_column_still_writes_nchar():
     assert line == "(1, N'a' + NCHAR(10) + N'b')"
     long = _values_line("nvarchar(max)", "nvarchar", "nstr", "A" * 3000 + "\n" + "B" * 3000)
     assert long == "(1, CAST(N'' AS nvarchar(max)) + N'" + "A" * 3000 + "' + NCHAR(10) + N'" + "B" * 3000 + "')"
+
+
+# --- 1b: a file written with NCHAR(n) before CHAR(n) still compares as unchanged ----------
+#
+# v1.0.21 and earlier wrote NCHAR(n) in a varchar column too. The database now scripts
+# CHAR(n) for the same rows, so the comparison treats the two as one token (CHAR(n) is
+# read as NCHAR(n), which keeps every sync record hashed from an NCHAR file valid).
+
+VARCHAR_COLUMNS = [
+    DataColumn("Id", "int", "int", False, "num"),
+    DataColumn("Body", "varchar", "varchar(8000)", False, "str"),
+]
+ROWS = [(1, "a\nb"), (2, "c\r\nd")]
+
+
+def _data(rows=ROWS) -> str:
+    """The script sqlsc writes now: CHAR(n) in the varchar column."""
+    return render(NOTE, VARCHAR_COLUMNS, ["Id"], rows)
+
+
+def _as_v1021(text: str) -> str:
+    """The same script as v1.0.21 wrote it: NCHAR(n) in the varchar column."""
+    old = text.replace("+ CHAR(", "+ NCHAR(")
+    assert old != text and "+ CHAR(" not in old
+    return old
+
+
+def _same(a: str, b: str) -> bool:
+    return comparable(NOTE, a) == comparable(NOTE, b)
+
+
+def test_a_v1021_varchar_file_with_nchar_matches_the_database_scripting_char():
+    db = _data()
+    assert "CHAR(10)" in db and "NCHAR" not in db
+    file = _as_v1021(db)
+    assert _same(db, file)
+    assert compare({NOTE: db}, {NOTE: file}) == []
+
+
+def test_the_sync_hash_of_a_v1021_file_still_matches():
+    file = _as_v1021(_data())
+    recorded = digest(comparable(NOTE, file))
+    # CHAR(n) is read as NCHAR(n), not the other way round: the NCHAR file's
+    # comparable text keeps its rows as written, so a hash recorded before still holds.
+    assert "NCHAR(10)" in comparable(NOTE, file)
+    assert digest(comparable(NOTE, _data())) == recorded
+    sync = SyncRecord(None)
+    sync.hashes[NOTE] = recorded
+    edited = _data([(1, "a\nb"), (2, "c\r\nX")])
+    assert sync.origin(NOTE, comparable(NOTE, _data()), comparable(NOTE, _as_v1021(edited))) == REPO
+    assert sync.origin(NOTE, comparable(NOTE, edited), comparable(NOTE, file)) == DATABASE
+
+
+def test_a_real_difference_beside_char_n_is_still_a_change():
+    assert not _same(_data([(1, "a\nb")]), _as_v1021(_data([(1, "a\nc")])))
+    assert not _same(_data([(1, "a\nb")]), _data([(1, "b\nb")]))
+    # A value v1.0.21 cut at 4,000 characters in the database, against the full file.
+    full = "A" * 3000 + "\n" + "B" * 3000
+    cut = full[:4000]
+    assert not _same(_data([(1, cut)]), _as_v1021(_data([(1, full)])))
+
+
+def test_char_n_inside_a_string_literal_counts_as_written():
+    quoted = _data([(1, "CHAR(10)")])
+    assert "'CHAR(10)'" in quoted
+    assert not _same(quoted, _data([(1, "NCHAR(10)")]))
+    assert not _same(_data([(1, "x CHAR(9) y")]), _data([(1, "x NCHAR(9) y")]))
+
+
+def test_char_n_from_32_up_and_inside_a_longer_name_is_not_normalized():
+    header, row = _data([(1, "a\nb")]), "(1, 'a' + CHAR(10) + 'b')"
+    assert row in header
+
+    def with_row(new: str) -> str:
+        return header.replace(row, new)
+
+    assert _same(with_row("(1, 'a' + CHAR(31) + 'b')"), with_row("(1, 'a' + NCHAR(31) + 'b')"))
+    assert _same(with_row("(1, 'a' + CHAR(0) + 'b')"), with_row("(1, 'a' + NCHAR(0) + 'b')"))
+    assert not _same(with_row("(1, 'a' + CHAR(40) + 'b')"), with_row("(1, 'a' + NCHAR(40) + 'b')"))
+    assert not _same(with_row("(1, 'a' + CHAR(32) + 'b')"), with_row("(1, 'a' + NCHAR(32) + 'b')"))
+    assert not _same(with_row("(1, 'a' + MYCHAR(9) + 'b')"), with_row("(1, 'a' + MYNCHAR(9) + 'b')"))
+    assert "MYCHAR(9)" in comparable(NOTE, with_row("(1, 'a' + MYCHAR(9) + 'b')"))
+
+
+def _script_rows(monkeypatch, text: str) -> None:
+    """The database scripts dbo.T's static data as `text`."""
+    monkeypatch.setattr(cli_mod.data_mod, "script_data", lambda conn, key, target: (text, 2))
+
+
+def _tracked_data(rows=ROWS) -> str:
+    return render(DATA, VARCHAR_COLUMNS, ["Id"], rows)
+
+
+def _upgraded_from_v1021(repo: Repo, monkeypatch) -> None:  # noqa: F811
+    """v1.0.21 scripted and committed the varchar rows with NCHAR(n), recording the
+    sync hash from that text; the database now scripts the same rows with CHAR(n)."""
+    _script_rows(monkeypatch, _as_v1021(_tracked_data()))
+    result = run(repo, "--json", "commit", "-m", "Rows with line breaks")
+    assert result.exit_code == 0, result.output
+    assert "NCHAR(10)" in data_file(repo).read_text(encoding="utf-8")
+    _script_rows(monkeypatch, _tracked_data())
+
+
+def test_status_after_the_upgrade_is_a_match(repo, monkeypatch):  # noqa: F811
+    _upgraded_from_v1021(repo, monkeypatch)
+    code, text, status = strict_status(repo)
+    assert status["changes"] == []
+    assert code == 0 and MATCH in text and status["completeness"] == COMPLETE
+
+
+def test_after_the_upgrade_a_real_change_names_the_side_that_moved(repo, monkeypatch):  # noqa: F811
+    _upgraded_from_v1021(repo, monkeypatch)
+    path = data_file(repo)
+    path.write_text(_as_v1021(_tracked_data([(1, "a\nb"), (2, "c\r\nX")])), encoding="utf-8")
+    code, _, status = strict_status(repo)
+    assert code == 1
+    assert [(c["object"], c["origin"]) for c in status["changes"]] == [("[dbo].[T]", REPO)]
+
+    path.write_text(_as_v1021(_tracked_data()), encoding="utf-8")
+    _script_rows(monkeypatch, _tracked_data([(1, "a\nb"), (2, "c\r\nX")]))
+    code, _, status = strict_status(repo)
+    assert code == 1
+    assert [(c["object"], c["origin"]) for c in status["changes"]] == [("[dbo].[T]", DATABASE)]
 
 
 # --- 2: merge conflicts in Migrations/ -----------------------------------------------------

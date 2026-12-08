@@ -388,7 +388,8 @@ primary key (or the first unique constraint; a table with neither cannot be
 tracked). Identity values are kept with `IDENTITY_INSERT`. Values are written so
 that the same rows always give the same file: dates in ISO 8601, floats with all
 17 digits, line breaks inside a value as `NCHAR(13)`/`NCHAR(10)` (`CHAR(13)`/
-`CHAR(10)` in a `varchar` or `char` column). Comparisons
+`CHAR(10)` in a `varchar` or `char` column; a file written with `NCHAR` there
+by v1.0.21 or earlier still compares as unchanged). Comparisons
 are case-sensitive, so `'Ok'` changed to `'OK'` is a change. Computed and
 `rowversion` columns are left out, and `geography`, `geometry` and `sql_variant`
 columns cannot be tracked. Static data suits small tables; `sqlsc` warns above
