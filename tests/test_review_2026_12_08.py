@@ -301,8 +301,9 @@ BINARY = b"\x00\x00\x00\x01Bud1\x00\x00\x10\x00\x81\xc3\x28\xfe\xff\x00"
 def test_read_folder_skips_files_in_migrations_that_are_not_sql(tmp_path):
     folder = tmp_path / "Migrations"
     folder.mkdir()
-    (folder / f"{MIGRATION}.sql").write_text(CLEAN, encoding="utf-8")
-    (folder / "002_upper.SQL").write_text("SELECT 2;\nGO\n", encoding="utf-8")
+    # Bytes, not write_text: on Windows write_text turns \n into \r\n and the exact text below would differ.
+    (folder / f"{MIGRATION}.sql").write_bytes(CLEAN.encode("utf-8"))
+    (folder / "002_upper.SQL").write_bytes(b"SELECT 2;\nGO\n")
     (folder / "Thumbs.db").write_bytes(BINARY)
     (folder / ".DS_Store").write_bytes(BINARY)
     (folder / "notes.txt").write_bytes(BINARY)
