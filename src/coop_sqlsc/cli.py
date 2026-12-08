@@ -5,7 +5,8 @@ JSON document with `--json` for coop-agent, CI and the SSMS add-in. No command
 ever prompts, so all of them run unattended.
 
 Exit codes: 0 done, 1 differences found (only with --exit-code), 2 a problem the
-user has to fix (config, sign-in, connection).
+user has to fix (config, sign-in, connection), 3 the comparison was incomplete,
+whether or not it found differences (only with `status --exit-code`).
 """
 
 from __future__ import annotations
@@ -72,6 +73,16 @@ err_console = Console(stderr=True, highlight=False)
 
 ACTION_STYLE = {NEW: "green", CHANGED: "yellow", DELETED: "red"}
 ACTION_WORDS = {NEW: "New", CHANGED: "Changed", DELETED: "Deleted"}
+
+# `status --exit-code` when it could not compare everything in scope (#109): not 0
+# (nothing says the two match), not 2 (the command itself worked), and not 1 even when
+# it found differences too, since 1 says that what differs is all of it.
+EXIT_INCOMPLETE = 3
+# Why a comparison is incomplete, as `kind` under status's `completeness.reasons`.
+FACET_UNREAD = "catalog_facet_unread"  # a catalog read failed, so a whole object type is out (#50); one per read
+OBJECT_UNREAD = "object_unread"  # the database lists the object but did not give it (#77, #78)
+MERGE_CONFLICT = "merge_conflict"  # the object's file has conflict markers, or git still lists it as unmerged
+HISTORY_UNKNOWN = "migration_history_unknown"  # the repo has scripts and sqlsc.Migration was not read (#31)
 
 
 @dataclass
@@ -349,7 +360,11 @@ PREPARED_BY_OPTION = click.option(
 
 @main.command()
 @click.option("--target", "-t", "target_name", help="Target to compare (default from sqlsc.yml).")
-@click.option("--exit-code", is_flag=True, help="Exit 1 when anything differs (for CI).")
+@click.option(
+    "--exit-code",
+    is_flag=True,
+    help="Exit 1 when anything differs, 3 when the comparison was incomplete, differences or not (for CI).",
+)
 @AS_OPTION
 @click.pass_obj
 def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | None) -> None:
@@ -369,6 +384,7 @@ def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | 
     pending = state.pending_migrations()
     git_info, git_notes = _repo_notes(state.config)
     state.warnings += git_notes
+    state.warnings += _hold_unmerged(state, git_info["unmerged"] if git_info else [])
     emit(
         opts,
         {
@@ -377,6 +393,8 @@ def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | 
             "git": git_info,
             "conflicted": [relative_path(k) for k in sorted(state.conflicted, key=lambda k: k.sort_key)],
             "unread": [relative_path(k) for k in sorted(state.unread, key=lambda k: k.sort_key)],
+            # Whether everything in scope was compared, whatever `changes` holds (#109).
+            "completeness": {"complete": not state.incomplete, "reasons": state.incomplete},
             "summary": counts,
             "sides": sides,
             "user": who,
@@ -399,8 +417,14 @@ def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | 
     )
     if not opts.as_json:
         _print_header(state)
-        if not changes:
+        if not changes and not state.incomplete:
             console.print(f"[green]✓[/] The repo matches the database ({len(state.db)} objects).")
+        elif not changes:
+            console.print(
+                f"[yellow]![/] The comparison is incomplete ({_incomplete_text(state.incomplete)}). No difference "
+                f"was found in the {len(state.db)} objects that were compared, which does not show that the repo "
+                "and the database are the same."
+            )
         else:
             _print_changes(changes, held, who)
             console.print()
@@ -409,6 +433,11 @@ def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | 
                 + _sides_text(sides, sum(1 for c in changes if c.uncommitted))
             )
             console.print("Run [bold]sqlsc diff <object>[/] to see one.")
+            if state.incomplete:
+                console.print(
+                    f"[yellow]![/] The comparison is incomplete ({_incomplete_text(state.incomplete)}): there may "
+                    "be differences besides the ones listed."
+                )
         if pending:
             console.print(
                 f"{len(pending)} migration script(s) have not run on '{escape(state.target.name)}' yet; "
@@ -420,6 +449,10 @@ def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | 
                 f"You have {len(mine)} object(s) checked out; [bold]sqlsc checkin[/] commits and releases them."
             )
         _print_warnings(state.warnings)
+    # Incomplete first: with a gap in it, the differences found are not known to be all
+    # of them, so the run is not the confirmed drift that exit 1 stands for.
+    if exit_code and state.incomplete:
+        sys.exit(EXIT_INCOMPLETE)
     if exit_code and (changes or pending):
         sys.exit(1)
 
@@ -676,6 +709,47 @@ def _repo_notes(cfg: config_mod.Config) -> tuple[dict[str, Any] | None, list[str
     except git_ops.GitError:
         return None, []
     return repo.to_json(), repo.warnings()
+
+
+def _hold_unmerged(state: State, unmerged: list[str]) -> list[str]:
+    """Calls the comparison incomplete for each object file in scope that git still lists
+    as unmerged and that carries no conflict markers (#109): a file changed on one side
+    of a merge and deleted on the other stays on disk whole, as one side has it, so it
+    can equal HEAD and the database while the merge is undecided. `unmerged` is relative
+    to the repository root. A file with markers has its reason already (see _read_state).
+    Adds to state.incomplete; returns the warnings."""
+    if not unmerged:
+        return []
+    try:
+        root = git_ops.repo_root(state.config.root)
+        prefix = state.scripts_dir.resolve().relative_to(root.resolve()).as_posix()
+    except (git_ops.GitError, ValueError):
+        return []
+    prefix = "" if prefix == "." else prefix + "/"
+    listed = {r["path"] for r in state.incomplete if r["kind"] == MERGE_CONFLICT}
+    warnings: list[str] = []
+    for path in unmerged:
+        rel = path[len(prefix) :]
+        if not path.startswith(prefix) or not layout_mod.object_file(rel):
+            continue
+        key = key_for_path(rel)
+        if key is None or not _tracks(state.target, key) or key in state.conflicted or relative_path(key) in listed:
+            continue
+        listed.add(relative_path(key))
+        state.incomplete.append(
+            {
+                "kind": MERGE_CONFLICT,
+                **_key_json(key),
+                "path": relative_path(key),
+                "detail": "git still lists its file as unmerged (an unresolved merge conflict without markers)",
+            }
+        )
+        warnings.append(
+            f"{relative_path(key)} is still unmerged in git (a conflict that leaves no markers, such as a file "
+            f"changed on one side and deleted on the other), so what {key.display} was compared with is not "
+            "settled. Resolve it (`git add` or `git rm` the file), then run again."
+        )
+    return warnings
 
 
 def _commit_changes(
@@ -1608,6 +1682,12 @@ class State:
     # nothing is committed as a deletion or deployed as a DROP, and their files and
     # sync records stay as they are. {key: why}; status lists them.
     unread: dict[ObjectKey, str] = field(default_factory=dict)
+    # Why the comparison does not cover everything in scope (#109): one typed reason
+    # (see FACET_UNREAD and the kinds after it) for each thing above and for a migration
+    # history that could not be read, and also for what leaves no file behind to list
+    # (an unread object the repo does not have yet, an unread type with no file).
+    # Empty when the comparison is complete. Says nothing about the changes found.
+    incomplete: list[dict[str, Any]] = field(default_factory=list)
     push_error: str | None = None
     setup_files: list[str] = field(default_factory=list)  # sqlsc.yml and friends, taken along by a commit
     # Files laid out schema first (`dbo/Tables/Customer.sql`: SSMS's Create Project from
@@ -1683,6 +1763,15 @@ def _read_state(opts: Opts, target_name: str | None, *, files: dict[str, str] | 
     # the markers as SQL and commit would overwrite the merge with the database's text.
     # Until it is resolved the object is out of every comparison, and status says so.
     conflicted = {k for k, text in folder.items() if git_ops.has_conflict_markers(text)}
+    incomplete: list[dict[str, Any]] = [
+        {
+            "kind": MERGE_CONFLICT,
+            **_key_json(k),
+            "path": relative_path(k),
+            "detail": "its file has unresolved merge conflict markers",
+        }
+        for k in sorted(conflicted, key=lambda k: k.sort_key)
+    ]
     for key in conflicted:
         folder.pop(key)
         warnings.append(
@@ -1710,6 +1799,7 @@ def _read_state(opts: Opts, target_name: str | None, *, files: dict[str, str] | 
                     except Exception as exc:  # pyodbc.Error: what has run here is unknown, not "nothing"
                         history_error = f"sqlsc.Migration could not be read: {_first_error_line(exc)}"
                         warnings.append(history_error)
+                        incomplete.append({"kind": HISTORY_UNKNOWN, "detail": history_error})
                 elif scripts:
                     warnings.append(f"Migration scripts are skipped: {target.label} cannot hold sqlsc.Migration.")
             finally:
@@ -1725,7 +1815,7 @@ def _read_state(opts: Opts, target_name: str | None, *, files: dict[str, str] | 
         raise
     warnings = list(result.warnings) + warnings
     unread: dict[ObjectKey, str] = {}
-    warnings += _hold_unread(target, result, folder, unread)
+    warnings += _hold_unread(target, result, folder, unread, reasons=incomplete)
     warnings += [
         f"{path} is in an object folder but its name is not schema.object.sql; it was ignored." for path in unknown
     ]
@@ -1748,6 +1838,7 @@ def _read_state(opts: Opts, target_name: str | None, *, files: dict[str, str] | 
         dependencies=dependencies,
         conflicted=conflicted,
         unread=unread,
+        incomplete=incomplete,
         other_layout=foreign,
     )
 
@@ -1783,22 +1874,34 @@ def _hold_unread(
     unread: dict[ObjectKey, str],
     *,
     again: bool = False,
+    reasons: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Takes what the database could not be read for out of the comparison, on both
     sides: a file for it would otherwise read as deleted from the database, and
     script/commit would write that deletion into the repo (#50, #77, #78). Moves the
     held files' keys from `folder` into `unread`; returns the warnings. `again`: a
     second read in the same run (after migration scripts or an update), which only
-    reports what was not held already."""
+    reports what was not held already. `reasons` collects one entry for each failed
+    read of a type and each object left out, with or without a file (#109; see
+    State.incomplete)."""
     warnings: list[str] = []
     # A type the catalog read came back incomplete for (#50).
     for obj_type, why in result.unread.items():
         if obj_type == "table" and not target.caps["tables"]:
             continue  # not scripted on this platform anyway
         keys = sorted((k for k in folder if k.type == obj_type), key=lambda k: k.sort_key)
+        if not keys and obj_type in result.unread_unused:
+            continue  # nothing of this type is in scope on either side: no gap (#109)
         for key in keys:
             unread[key] = why
             folder.pop(key)
+        if reasons is not None:
+            # One reason for each read that failed; the files are held once, whatever the count.
+            paths = [relative_path(k) for k in keys]
+            reasons.extend(
+                {"kind": FACET_UNREAD, "type": obj_type, "facet": facet, "paths": paths, "detail": detail}
+                for facet, detail in result.unread_facets[obj_type]
+            )
         if again and not keys:
             continue
         label = TYPE_LABELS.get(obj_type, obj_type).lower()
@@ -1811,6 +1914,16 @@ def _hold_unread(
         result.objects.pop(key, None)
         if key in unread:
             continue
+        if reasons is not None:
+            reasons.append(
+                {
+                    "kind": OBJECT_UNREAD,
+                    **_key_json(key),
+                    "path": relative_path(key),
+                    "tracked": key in folder,
+                    "detail": why,
+                }
+            )
         if key in folder:
             folder.pop(key)
             unread[key] = why
@@ -1883,6 +1996,20 @@ def _sides(changes: list[Change]) -> dict[str, int]:
         "conflicts": sum(1 for c in changes if c.origin == BOTH),
         "unknown_side": sum(1 for c in changes if c.origin == UNKNOWN),
     }
+
+
+def _incomplete_text(reasons: list[dict[str, Any]]) -> str:
+    """What a status comparison left out, in a few words (the warnings carry the detail)."""
+    words = {
+        FACET_UNREAD: "{} object type(s) not read",
+        OBJECT_UNREAD: "{} object(s) not read",
+        MERGE_CONFLICT: "{} file(s) with an unresolved merge conflict",
+        HISTORY_UNKNOWN: "migration history not read",
+    }
+    counts = {kind: sum(1 for r in reasons if r["kind"] == kind) for kind in words}
+    # Two failed reads of one type are two reasons and still one type left out.
+    counts[FACET_UNREAD] = len({r["type"] for r in reasons if r["kind"] == FACET_UNREAD})
+    return ", ".join(text.format(counts[kind]) for kind, text in words.items() if counts[kind])
 
 
 def _sides_text(sides: dict[str, int], files: int = 0) -> str:

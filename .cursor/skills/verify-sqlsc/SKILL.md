@@ -55,7 +55,7 @@ The harness is `scripts/verify.sh`. Prefer one full run over typing the commands
 - [Commit](features/commit-changes.md) — `commit` and the git result. Needs SQL Server.
 - [Get latest](features/get-latest.md) — `--output` writes a script and does not apply it; a second run applies it to an empty database. Needs SQL Server.
 
-Commands use `--json`. Assert the document and the exit code. `--json` still exits 1 for `status --exit-code` when something differs, and exits 2 for a problem the user has to fix (`"ok": false` and `error.kind`). Human text on stderr is not the contract, except the unknown-command check.
+Commands use `--json`. Assert the document and the exit code. `--json` still exits 1 for `status --exit-code` when something differs (3 when `completeness.complete` is false, whether or not something differs), and exits 2 for a problem the user has to fix (`"ok": false` and `error.kind`). Human text on stderr is not the contract, except the unknown-command check.
 
 The SQL drive uses one source database that already has `sales.Customer`, scripts it into a `schema`-layout repo, commits, then applies that repo to a second empty database under a target named `empty`. The empty database is a different target so it does not share `.sqlsc/sync/dev.json`.
 
