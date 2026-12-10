@@ -317,3 +317,28 @@ def test_status_reads_past_a_binary_file_in_migrations(repo, monkeypatch):  # no
     record_migration(monkeypatch)
     code, text, status = strict_status(repo)
     assert code == 0 and MATCH in text and status["completeness"] == COMPLETE
+
+
+# --- #111: diff shows no NCHAR(n) to CHAR(n) hunks on unchanged rows ------------------------
+
+
+def test_the_diff_of_a_v1021_file_shows_only_the_row_that_changed():
+    rows = [(1, "a\nb"), (2, "c\r\nd"), (3, "e\nf")]
+    db = _data([(1, "a\nb"), (2, "c\r\nX"), (3, "e\nf")])
+    file = _as_v1021(_data(rows))
+    (change,) = compare({NOTE: db}, {NOTE: file})
+    hunks = [line for line in change.unified_diff().splitlines() if line[:1] in "+-" and line[:3] not in ("---", "+++")]
+    assert hunks == [
+        "-             ,(2, 'c' + NCHAR(13) + NCHAR(10) + 'd')",
+        "+             ,(2, 'c' + CHAR(13) + CHAR(10) + 'X')",
+    ]
+    # Display only: the change still carries the file's own text.
+    assert change.file_text == file
+
+
+def test_the_diff_keeps_rows_the_comparison_does_count_as_different():
+    db = _data([(1, "a\nb"), (2, "x CHAR(9) y")])
+    file = _data([(1, "a\nb"), (2, "x NCHAR(9) y")])
+    (change,) = compare({NOTE: db}, {NOTE: file})
+    diff = change.unified_diff()
+    assert "-             ,(2, 'x NCHAR(9) y')" in diff and "+             ,(2, 'x CHAR(9) y')" in diff
