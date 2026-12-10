@@ -366,8 +366,10 @@ holds.
 
 **The edit guard** (`sqlsc guard install`) goes further on SQL Server, Azure SQL
 and Fabric SQL database: a database-level DDL trigger rolls back an `ALTER`,
-`DROP` or index change to an object that a different login has checked out, and
-says who has it. It reads the lock table in the same database, so it only works
+`DROP`, `sp_rename` or index change to an object that a different login has
+checked out, and says who has it. A guard installed by an earlier sqlsc does not
+see `sp_rename`; run `sqlsc guard install` again to bring it up to date. It reads
+the lock table in the same database, so it only works
 when locks are not kept elsewhere, and it tells people apart by database login:
 two people sharing one SQL login are the same person to it. An agent signed in as you (coop-agent with your `az login`) is you to it too. Remove it with
 `sqlsc guard remove`. Note that `get-latest` run by someone else is stopped by

@@ -10,7 +10,7 @@ from click.testing import CliRunner
 
 from coop_sqlsc.cli import main
 from coop_sqlsc.config import build_target, load
-from coop_sqlsc.locks import LockError, check_lock_target, key_from_name
+from coop_sqlsc.locks import GUARD_EVENTS, GUARD_SQL, LockError, check_lock_target, key_from_name
 from coop_sqlsc.objects import ObjectKey
 
 from .conftest import SAMPLE, connect
@@ -202,10 +202,18 @@ def test_guard_stops_other_logins_changing_a_checked_out_object(tmp_path, server
         )
         with pytest.raises(pyodbc.Error, match="checked out by alice@example.com"):
             bob.cursor().execute("ALTER VIEW sales.vCustomerTotals AS SELECT 1 AS CustomerID, 0 AS Total")
+        # sp_rename raises RENAME, not ALTER_VIEW (#117): a rename would orphan alice's checkout.
+        with pytest.raises(pyodbc.Error, match="checked out by alice@example.com"):
+            bob.cursor().execute("EXEC sp_rename 'sales.vCustomerTotals', 'vRenamedByBob'")
+        exists = "SELECT OBJECT_ID('sales.vCustomerTotals'), OBJECT_ID('sales.vRenamedByBob')"
+        found, renamed = admin.cursor().execute(exists).fetchone()
+        assert found is not None and renamed is None
         bob.cursor().execute("ALTER VIEW sales.vAllTotals AS SELECT SUM(Total) AS Total FROM sales.vCustomerTotals")
         bob.close()
-        # The login that checked it out may change it.
+        # The login that checked it out may change it, and rename it.
         admin.cursor().execute("ALTER VIEW sales.vCustomerTotals AS SELECT 1 AS CustomerID, 0 AS Total")
+        admin.cursor().execute("EXEC sp_rename 'sales.vCustomerTotals', 'vRenamedByAlice'")
+        admin.cursor().execute("EXEC sp_rename 'sales.vRenamedByAlice', 'vCustomerTotals'")
         assert sqlsc(config, "guard", "remove")["installed"] is False
     finally:
         admin.cursor().execute(f"DROP USER IF EXISTS [{login}]")
@@ -219,3 +227,10 @@ def test_guard_stops_other_logins_changing_a_checked_out_object(tmp_path, server
             master.cursor().execute(f"KILL {spid}")  # the driver pools bob's connection
         master.cursor().execute(f"DROP LOGIN [{login}]")
         master.close()
+
+
+def test_the_guard_listens_for_sp_rename():
+    """sp_rename raises the RENAME event, not ALTER_TABLE or ALTER_VIEW (#117)."""
+    events = [e.strip() for e in GUARD_EVENTS.split(",")]
+    assert "RENAME" in events
+    assert f"FOR {GUARD_EVENTS}\n" in GUARD_SQL

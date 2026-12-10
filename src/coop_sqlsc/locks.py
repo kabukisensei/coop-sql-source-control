@@ -376,9 +376,13 @@ def _git_config(root: Path, key: str) -> str:
 # --- the edit guard -------------------------------------------------------------------------
 
 GUARD_NAME = "sqlsc_guard"
+# RENAME is sp_rename's event: it raises no ALTER_* event, and a rename would leave the
+# lock row naming an object that no longer exists (#117). Its ObjectName is the old name,
+# so the lookup below finds the checkout as for an ALTER. `guard install` is CREATE OR
+# ALTER, so running it again brings an installed guard up to these events.
 GUARD_EVENTS = (
     "ALTER_TABLE, DROP_TABLE, ALTER_VIEW, DROP_VIEW, ALTER_PROCEDURE, DROP_PROCEDURE, "
-    "ALTER_FUNCTION, DROP_FUNCTION, ALTER_TRIGGER, DROP_TRIGGER, CREATE_INDEX, ALTER_INDEX, DROP_INDEX"
+    "ALTER_FUNCTION, DROP_FUNCTION, ALTER_TRIGGER, DROP_TRIGGER, CREATE_INDEX, ALTER_INDEX, DROP_INDEX, RENAME"
 )
 GUARD_SQL = f"""CREATE OR ALTER TRIGGER {GUARD_NAME} ON DATABASE
 FOR {GUARD_EVENTS}
