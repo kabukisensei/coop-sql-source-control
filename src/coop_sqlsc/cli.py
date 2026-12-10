@@ -370,7 +370,7 @@ PREPARED_BY_OPTION = click.option(
 def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | None) -> None:
     """Show which objects differ between the database and the repo, and who has them checked out."""
     state = _read_state(opts, target_name)
-    differences = state.changes()
+    differences = state.changes(read_only=True)
     # Files that already match the database but are not committed yet (from `script`,
     # `data add` or an applied edit) count too: commit takes them, so status shows them.
     try:
@@ -465,7 +465,7 @@ def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | 
 def diff(opts: Opts, objects: tuple[str, ...], target_name: str | None, context: int) -> None:
     """Show the text differences, for all objects or the ones named (e.g. dbo.Customer)."""
     state = _read_state(opts, target_name)
-    changes = _filter(state.changes(), objects)
+    changes = _filter(state.changes(read_only=True), objects)
     items = [{**c.to_json(), "diff": c.unified_diff(context=context)} for c in changes]
     emit(opts, {"command": "diff", **state.header(), "changes": items, "warnings": state.warnings})
     if opts.as_json:
@@ -479,6 +479,7 @@ def diff(opts: Opts, objects: tuple[str, ...], target_name: str | None, context:
             raise
         for change in pending:
             console.print(f"  {escape(change.key.display)}: {_side_note(change)} ([bold]sqlsc commit[/]).")
+        _print_warnings(state.warnings)
         return
     for change, item in zip(changes, items, strict=True):
         style = ACTION_STYLE[change.action]
@@ -498,7 +499,7 @@ def script(opts: Opts, objects: tuple[str, ...], target_name: str | None, dry_ru
     state = _read_state(opts, target_name)
     if not dry_run:
         _refuse_other_layout(opts, state)
-    changes = _filter(state.changes(), objects)
+    changes = _filter(state.changes(read_only=dry_run), objects)
     if not dry_run:
         _refuse_long_names(opts, changes)
     written: list[dict[str, str]] = []
@@ -506,7 +507,10 @@ def script(opts: Opts, objects: tuple[str, ...], target_name: str | None, dry_ru
         if not dry_run:
             _write_from_database(state, change)
         written.append(change.to_json())
-    state.sync.save()
+    if dry_run:
+        state.save_sync_or_warn()  # a dry run writes nothing else, so it reads like status (#116)
+    else:
+        state.sync.save()
     emit(
         opts,
         {
@@ -1735,11 +1739,29 @@ class State:
     def header(self) -> dict[str, Any]:
         return {"target": self.target.summary(), "folder": str(self.scripts_dir), "layout": layout_mod.active_layout()}
 
-    def changes(self) -> list[Change]:
-        """The differences, with the side that moved; also brings the sync record up to date."""
+    def changes(self, *, read_only: bool = False) -> list[Change]:
+        """The differences, with the side that moved; also brings the sync record up to date.
+        `read_only` commands (status, diff, script --dry-run) take a record that cannot be
+        saved as a warning, not a failure (#116); a command that writes the repo or the
+        database still stops there, before it changes anything."""
         changes = compare(self.db, self.folder, self.sync, held=set(self.unread))
-        self.sync.save()
+        if read_only:
+            self.save_sync_or_warn()
+        else:
+            self.sync.save()
         return changes
+
+    def save_sync_or_warn(self) -> None:
+        """Save the sync record, or add one warning saying why it could not be saved."""
+        problem = self.sync.try_save()
+        if problem is None:
+            return
+        warning = (
+            f"Could not save {self.sync.display_path} ({problem}); "
+            "'Changed in' may read unknown until it can be written."
+        )
+        if warning not in self.warnings:
+            self.warnings.append(warning)
 
 
 def _load_config(opts: Opts) -> config_mod.Config:

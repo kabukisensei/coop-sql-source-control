@@ -112,6 +112,24 @@ class SyncRecord:
         atomic_write_text(self.path, json.dumps(payload, indent=1) + "\n")
         self.dirty = False
 
+    def try_save(self) -> str | None:
+        """save, for a command that only reads (status, diff, script --dry-run): the
+        record is optional, so a folder that cannot be written (a read-only checkout,
+        `.sqlsc` owned by someone else or a file) is not a reason to fail the command
+        (#116). Returns why the record could not be saved, or None. The record stays
+        in memory and dirty, and the file on disk keeps its previous bytes."""
+        try:
+            self.save()
+        except OSError as exc:
+            return exc.strerror or str(exc) or type(exc).__name__
+        return None
+
+    @property
+    def display_path(self) -> str:
+        """Where the record is kept, relative to sqlsc.yml (`.sqlsc/sync/dev.json`)."""
+        name = self.path.name if self.path is not None else "<target>.json"
+        return (SYNC_DIR / name).as_posix()
+
     def __contains__(self, key: ObjectKey) -> bool:
         return key in self.hashes
 
