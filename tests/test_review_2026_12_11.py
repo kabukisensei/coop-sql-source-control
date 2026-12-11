@@ -3,7 +3,8 @@
 `sqlsc script` wrote the database's version over every difference, whichever side
 moved. A view edited by hand in the repo was overwritten, and a new file with no
 object in the database (no sync record yet) was deleted, though `commit` holds both
-back. Now script leaves them, says why, and writes them only with --force.
+back. Now script with no objects named leaves them and says why; naming the object,
+or --force, writes the database's side.
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ def test_script_leaves_a_hand_edit_and_a_new_file_and_says_why(repo):  # noqa: F
     held = {h["object"]: h for h in out["held_back"]}
     assert set(held) == {VIEW.display, "[dbo].[vHand]"}
     assert (held[VIEW.display]["action"], held[VIEW.display]["origin"]) == (CHANGED, REPO)
-    assert "sqlsc script --force" in held[VIEW.display]["reason"]
+    assert "sqlsc script <object>" in held[VIEW.display]["reason"]
     assert held["[dbo].[vHand]"]["action"] == DELETED
     assert view_file(repo).read_text(encoding="utf-8") == HAND_EDIT, "the hand edit survives"
     assert _new_file(repo).read_text(encoding="utf-8") == NEW_VIEW, "the new file survives"
@@ -50,11 +51,14 @@ def test_script_leaves_a_hand_edit_and_a_new_file_and_says_why(repo):  # noqa: F
     assert text.output.count("Left ") == 2 and "vT" in text.output and "vHand" in text.output
 
 
-def test_script_names_an_object_and_still_keeps_the_repo_side(repo):  # noqa: F811
+def test_naming_the_object_is_the_choice_that_the_database_wins(repo):  # noqa: F811
+    # coop-agent scripts an object by name after the person says the database's side wins.
     view_file(repo).write_text(HAND_EDIT, encoding="utf-8")
+    _new_file(repo).write_text(NEW_VIEW, encoding="utf-8")
     out = json.loads(run(repo, "--json", "script", "dbo.vT").output)
-    assert out["files"] == [] and [h["object"] for h in out["held_back"]] == [VIEW.display]
-    assert view_file(repo).read_text(encoding="utf-8") == HAND_EDIT
+    assert [f["object"] for f in out["files"]] == [VIEW.display] and out["held_back"] == []
+    assert "Flag" not in view_file(repo).read_text(encoding="utf-8")
+    assert _new_file(repo).exists(), "an object not named is not touched"
 
 
 def test_script_force_writes_the_database_side(repo):  # noqa: F811

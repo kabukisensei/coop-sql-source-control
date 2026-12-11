@@ -497,15 +497,16 @@ def diff(opts: Opts, objects: tuple[str, ...], target_name: str | None, context:
 def script(opts: Opts, objects: tuple[str, ...], target_name: str | None, dry_run: bool, force: bool) -> None:
     """Write the database's objects into the repo folder (new, changed and deleted files).
 
-    A file the repo changed since the last sync (a hand edit, a teammate's file, a file
-    with no sync record and no object in the database) is left alone, as commit leaves
-    it, unless --force: writing the database's version would throw that edit away."""
+    With no objects named, a file the repo changed since the last sync (a hand edit, a
+    teammate's file, a file with no object in the database) is left alone, as commit
+    leaves it, unless --force: writing the database's version would throw that edit
+    away. Naming an object is the decision that the database's side wins."""
     state = _read_state(opts, target_name)
     if not dry_run:
         _refuse_other_layout(opts, state)
     changes = _filter(state.changes(), objects)
     held_back: list[Change] = []
-    if not force:
+    if not force and not objects:
         held_back = [c for c in changes if _script_holds(c)]
         changes = [c for c in changes if c not in held_back]
     if not dry_run:
@@ -2146,26 +2147,26 @@ def _script_hold_reason(change: Change) -> str:
     if change.origin == BOTH:
         return (
             "changed in the database and in the repo since your last sync; "
-            "diff it, then `sqlsc script --force` writes the database's version"
+            "diff it, then `sqlsc script <object>` writes the database's version"
         )
     if change.action == DELETED and change.origin == UNKNOWN:
         return (
             "a file with no sync record and no object in the database; `sqlsc get-latest` creates it "
-            "(`sqlsc script --force` deletes the file)"
+            "(`sqlsc script <object>` deletes the file)"
         )
     if change.action == DELETED:
         return (
             "in the repo but never applied here; `sqlsc get-latest` creates it "
-            "(`sqlsc script --force` deletes the file)"
+            "(`sqlsc script <object>` deletes the file)"
         )
     if change.action == NEW:
         return (
             "the repo dropped it since your last sync; "
-            "`sqlsc get-latest --allow-drops` drops it here (`sqlsc script --force` writes the file back)"
+            "`sqlsc get-latest --allow-drops` drops it here (`sqlsc script <object>` writes the file back)"
         )
     return (
         "the repo changed it since your last sync; `sqlsc get-latest` applies it "
-        "(`sqlsc script --force` overwrites the file with the database's version)"
+        "(`sqlsc script <object>` overwrites the file with the database's version)"
     )
 
 
