@@ -26,8 +26,8 @@ HAND_EDIT = "CREATE VIEW dbo.vT AS SELECT Id, 1 AS Flag FROM dbo.T\nGO\n"
 NEW_VIEW = "CREATE VIEW dbo.vHand AS SELECT 1 AS One\nGO\n"
 
 
-def _new_file(repo: Repo):
-    return repo / "database" / "Views" / "dbo.vHand.sql"
+def _new_file(r: Repo):
+    return r / "database" / "Views" / "dbo.vHand.sql"
 
 
 def test_script_leaves_a_hand_edit_and_a_new_file_and_says_why(repo):  # noqa: F811
