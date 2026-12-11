@@ -225,8 +225,11 @@ def _literal(value: Any, column: DataColumn) -> str:
         return "0x" + bytes(value).hex().upper()
     text = str(value)
     prefix = "N" if kind == "nstr" else ""
-    # Control characters (line breaks, tabs) are written as NCHAR(n) so the
-    # script's own line endings and trailing spaces never change a value.
+    # Control characters (line breaks, tabs) are written as NCHAR(n), or CHAR(n)
+    # in a varchar/char value, so the script's own line endings and trailing spaces
+    # never change a value. NCHAR(n) is nchar, which would make a varchar `+` chain
+    # nvarchar and cut it at 4,000 characters instead of 8,000.
+    char = "NCHAR" if kind == "nstr" else "CHAR"
     parts: list[str] = []
     run = ""
     for ch in text:
@@ -234,7 +237,7 @@ def _literal(value: Any, column: DataColumn) -> str:
             if run:
                 parts.append(f"{prefix}'{run}'")
                 run = ""
-            parts.append(f"NCHAR({ord(ch)})")
+            parts.append(f"{char}({ord(ch)})")
         else:
             run += "''" if ch == "'" else ch
     if run or not parts:

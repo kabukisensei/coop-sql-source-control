@@ -275,41 +275,16 @@ namespace CoopSqlSourceControl
                 return;
             }
 
-            var changes = ChangeInfo.ListFrom(result.Json);
-            ChangesGrid.ItemsSource = changes;
+            ChangesGrid.ItemsSource = ChangeInfo.ListFrom(result.Json);
             LocksGrid.ItemsSource = LockInfo.ListFrom(result.Json, "locks");
-            var warnings = Warnings(result.Json);
-            var pending = MigrationInfo.PendingFrom(result.Json);
-            Say((changes.Count == 0
-                    ? "The repo matches " + target.Name + "."
-                    : changes.Count + " object(s) differ between " + target.Name + " and the repo" + Sides(changes) + ".")
-                + (pending.Count > 0 ? " " + pending.Count + " migration script(s) have not run on " + target.Name + " yet; Get latest runs them." : string.Empty)
-                + (warnings.Length > 0 ? " " + warnings : string.Empty));
-        }
-
-        /// <summary>": 2 to commit, 1 to get latest, 1 changed on both sides", from the Changed in column.</summary>
-        private static string Sides(IList<ChangeInfo> changes)
-        {
-            var parts = new List<string>();
-            var toCommit = changes.Count(c => c.Origin == "database");
-            var toGet = changes.Count(c => c.IsFromRepo);
-            var both = changes.Count(c => c.IsConflict);
-            if (toCommit > 0)
+            // An incomplete comparison is not a match, whatever the changes list holds (#114).
+            var details = StatusReport.Details(result.Json);
+            if (details.Length > 0)
             {
-                parts.Add(toCommit + " to commit");
+                ShowOutput(details, switchTab: false);
             }
 
-            if (toGet > 0)
-            {
-                parts.Add(toGet + " to get latest");
-            }
-
-            if (both > 0)
-            {
-                parts.Add(both + " changed on both sides");
-            }
-
-            return parts.Count == 0 ? string.Empty : ": " + string.Join(", ", parts);
+            Say(StatusReport.Describe(target.Name, result.Json));
         }
 
         // --- changes tab -----------------------------------------------------------------
@@ -757,12 +732,6 @@ namespace CoopSqlSourceControl
             var git = json["git"] as JObject;
             var pulled = git?.Value<int?>("pulled") ?? 0;
             return pulled > 0 ? " Pulled " + pulled + " commit(s) from " + git.Value<string>("upstream") + " first." : string.Empty;
-        }
-
-        private static string Warnings(JObject json)
-        {
-            var warnings = (json["warnings"] as JArray)?.Select(w => w.ToString()).ToList() ?? new List<string>();
-            return string.Join(" ", warnings);
         }
 
         private void ClearGrids()

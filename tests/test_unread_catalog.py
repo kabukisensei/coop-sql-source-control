@@ -94,6 +94,20 @@ def test_a_failed_facet_read_holds_the_type_back(facet):
     assert any("Skipped" in w for w in result.warnings)
 
 
+def test_two_failed_facets_of_one_type_are_both_kept():
+    """#109: `unread` holds the type once, under the first reason; `unread_facets` keeps
+    every read that failed, so the second failure is not lost."""
+    result = catalog.read_database(fake_connection(HEALTHY, {catalog.KEYS_SQL, catalog.INDEXES_SQL}), TARGET)
+    assert list(result.unread) == ["table"] and "keys could not be read" in result.unread["table"]
+    assert [facet for facet, _ in result.unread_facets["table"]] == ["keys", "indexes"]
+    assert [why.split(" could not be read")[0] for _, why in result.unread_facets["table"]] == ["keys", "indexes"]
+    assert TABLE not in result.objects and VIEW in result.objects
+
+    one = catalog.read_database(fake_connection(HEALTHY, {catalog.SCHEMAS_SQL}), TARGET)
+    assert one.unread_facets == {"schema": [("schemas", one.unread["schema"])]}
+    assert catalog.read_database(fake_connection(HEALTHY), TARGET).unread_facets == {}
+
+
 def test_a_genuinely_empty_index_read_still_records_the_removal():
     rows = {**HEALTHY, catalog.INDEXES_SQL: []}
     result = catalog.read_database(fake_connection(rows), TARGET)
@@ -104,6 +118,53 @@ def test_a_genuinely_empty_index_read_still_records_the_removal():
     assert [(c.key, c.action) for c in changes] == [(TABLE, "changed")]
     statements, _ = table_changes(TABLE, changes[0].db_text, changes[0].file_text, allow_drops=False)
     assert any("CREATE NONCLUSTERED INDEX IX_T" in s for s in statements)
+
+
+def test_a_failed_collation_read_with_no_table_in_scope_is_marked_unused():
+    """#109: the collation is read before the tables are listed. With the only table in a
+    schema sqlsc.yml leaves out, the failed read described nothing that is compared."""
+    failing = {catalog.COLLATION_SQL}
+    in_scope = catalog.read_database(fake_connection(HEALTHY, failing), TARGET)
+    assert list(in_scope.unread) == ["table"] and in_scope.unread_unused == set()
+
+    without_dbo = Target(
+        name="dev", kind="sql_server", server="", database="Fixture", auth="entra", ignore_schemas=frozenset({"dbo"})
+    )
+    result = catalog.read_database(fake_connection(HEALTHY, failing), without_dbo)
+    assert list(result.unread) == ["table"], "a table file in scope is still held for it (#50)"
+    assert result.unread_unused == {"table"}
+    assert SCHEMA in result.objects
+
+    # A failed schema read is never unused: it is the list of schemas itself.
+    result = catalog.read_database(fake_connection(HEALTHY, {catalog.SCHEMAS_SQL}), without_dbo)
+    assert list(result.unread) == ["schema"] and result.unread_unused == set()
+
+
+def test_a_failed_read_is_unused_when_the_filters_leave_no_schema_in_scope():
+    """`schemas` with every name also under `exclude_schemas`: the exclusion wins, nothing
+    can be in scope, so a failed list of schemas had nothing to give. One name still in
+    scope, and it is the list again."""
+    failing = {catalog.SCHEMAS_SQL}
+
+    def target(include: set[str], ignore: set[str]) -> Target:
+        return Target(
+            name="dev",
+            kind="sql_server",
+            server="",
+            database="Fixture",
+            auth="entra",
+            include_schemas=frozenset(include),
+            ignore_schemas=frozenset(ignore),
+        )
+
+    result = catalog.read_database(fake_connection(HEALTHY, failing), target({"sales"}, {"sales"}))
+    assert list(result.unread) == ["schema"] and result.unread_unused == {"schema"}
+    assert result.objects == {}
+
+    result = catalog.read_database(fake_connection(HEALTHY, failing), target({"sales", "dbo"}, {"sales"}))
+    assert list(result.unread) == ["schema"] and result.unread_unused == set()
+    result = catalog.read_database(fake_connection(HEALTHY, failing), target({"sales"}, set()))
+    assert list(result.unread) == ["schema"] and result.unread_unused == set()
 
 
 # --- through the CLI: nothing written, nothing deleted, nothing planned --------------

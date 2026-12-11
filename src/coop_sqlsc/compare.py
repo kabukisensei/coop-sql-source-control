@@ -10,6 +10,7 @@ applied to it).
 from __future__ import annotations
 
 import difflib
+import re
 from dataclasses import dataclass
 
 from .layout import relative_path
@@ -212,20 +213,26 @@ def _comparable_data(text: str) -> str:
     return "\n".join(lines[:start] + rows + lines[end:])
 
 
+_CONTROL_CHAR = re.compile(r"CHAR\((\d+)\)")
+
+
 def _drop_n_prefix(row: str) -> str:
-    """N'x' and 'x' are the same value once CAST to the column's type; quoted text is left alone."""
+    """N'x' and 'x' are the same value once CAST to the column's type, and so are
+    CHAR(n) and NCHAR(n) for a control character (n < 32): sqlsc wrote NCHAR(n) in a
+    varchar column up to v1.0.21 and writes CHAR(n) now. CHAR(n) is read as NCHAR(n),
+    so a sync record hashed from an NCHAR file stays valid. Quoted text is left alone."""
     out: list[str] = []
     in_string = False
     for i, ch in enumerate(row):
+        at_word_start = not (i and (row[i - 1].isalnum() or row[i - 1] == "_"))
         if ch == "'":
             in_string = not in_string
-        elif (
-            not in_string
-            and ch == "N"
-            and row[i + 1 : i + 2] == "'"
-            and not (i and (row[i - 1].isalnum() or row[i - 1] == "_"))
-        ):
+        elif not in_string and ch == "N" and row[i + 1 : i + 2] == "'" and at_word_start:
             continue
+        elif not in_string and ch == "C" and at_word_start:
+            control = _CONTROL_CHAR.match(row, i)
+            if control and int(control.group(1)) < 32:
+                out.append("N")
         out.append(ch)
     return "".join(out)
 
