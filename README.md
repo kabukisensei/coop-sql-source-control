@@ -322,6 +322,32 @@ set `locks: repo:`.
 A Fabric Lakehouse or Synapse serverless pool cannot hold the table, so those
 need `locks: target:`. The `sqlsc` schema is never scripted or compared.
 
+### Upgrading the lock table
+
+`SchemaName`, `ObjectName` and `LockedBy` are `nvarchar` (128, 128 and 256).
+They used to be `varchar`, which stores characters in the database collation's
+code page. Under a Latin1 collation a name such as `dbo.売上` was saved as
+`dbo.??`: sqlsc could not release that lock, the edit guard compared the real
+name with `??` and never fired, and two names of the same length became the
+same row.
+
+The first `sqlsc checkout` or `sqlsc guard install` after an upgrade runs
+`ensure()`, which converts those columns once, in a transaction. Each column
+that is still `varchar` becomes `nvarchar` of the same length and nullability.
+A primary key, unique constraint, index or other constraint that covers one of
+those columns is dropped and recreated around the change, and the edit guard
+is rewritten so its `@owner` variable is `nvarchar`. User-created statistics
+on those columns are dropped and recreated in that same transaction, because
+SQL Server will not change the type while they exist. A second run does
+nothing. ASCII rows are unchanged. A name already stored as `?` cannot be
+recovered. The conversion needs `ALTER` permission on `sqlsc.ObjectLock`.
+Without it the table is left as it is, sqlsc prints one warning (and, with
+`--json`, puts that warning in `warnings`), and checkout, locks and unlock
+keep working as they do today for names the old columns can store. The
+warning is printed again on the next `ensure()` until someone with `ALTER`
+rights runs it. If the columns do convert but this login cannot change the
+guard trigger, the trigger is left as it is and a separate warning says so.
+
 - `status` shows who has each changed object checked out.
 - `commit` leaves objects someone else has checked out for them to check in
   (`--force` commits them anyway); `checkin` commits only your own. An object
