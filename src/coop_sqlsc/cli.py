@@ -492,13 +492,22 @@ def diff(opts: Opts, objects: tuple[str, ...], target_name: str | None, context:
 @click.argument("objects", nargs=-1)
 @click.option("--target", "-t", "target_name", help="Target to read (default from sqlsc.yml).")
 @click.option("--dry-run", is_flag=True, help="Show what would be written without touching files.")
+@click.option("--force", is_flag=True, help="Also overwrite or delete files the repo changed since the last sync.")
 @click.pass_obj
-def script(opts: Opts, objects: tuple[str, ...], target_name: str | None, dry_run: bool) -> None:
-    """Write the database's objects into the repo folder (new, changed and deleted files)."""
+def script(opts: Opts, objects: tuple[str, ...], target_name: str | None, dry_run: bool, force: bool) -> None:
+    """Write the database's objects into the repo folder (new, changed and deleted files).
+
+    A file the repo changed since the last sync (a hand edit, a teammate's file, a file
+    with no sync record and no object in the database) is left alone, as commit leaves
+    it, unless --force: writing the database's version would throw that edit away."""
     state = _read_state(opts, target_name)
     if not dry_run:
         _refuse_other_layout(opts, state)
     changes = _filter(state.changes(), objects)
+    held_back: list[Change] = []
+    if not force:
+        held_back = [c for c in changes if _script_holds(c)]
+        changes = [c for c in changes if c not in held_back]
     if not dry_run:
         _refuse_long_names(opts, changes)
     written: list[dict[str, str]] = []
@@ -515,13 +524,16 @@ def script(opts: Opts, objects: tuple[str, ...], target_name: str | None, dry_ru
             "dry_run": dry_run,
             "summary": summarize(changes),
             "files": written,
+            "held_back": [{**c.to_json(), "reason": _script_hold_reason(c)} for c in held_back],
             "warnings": state.warnings,
         },
     )
     if opts.as_json:
         return
     _print_header(state)
-    if not changes:
+    if not changes and held_back:
+        console.print("[yellow]![/] Nothing written; every difference is a change on the repo's side.")
+    elif not changes:
         console.print("[green]✓[/] Nothing to write; the repo already matches the database.")
     else:
         verb = "Would write" if dry_run else "Wrote"
@@ -534,6 +546,8 @@ def script(opts: Opts, objects: tuple[str, ...], target_name: str | None, dry_ru
             f"[green]✓[/] {verb} {len(changes)} file(s) in {escape(str(state.scripts_dir))}."
             + ("" if dry_run else " Review with `git diff`, then commit.")
         )
+    for change in held_back:
+        console.print(f"[yellow]![/] Left {escape(change.key.display)}: {escape(_script_hold_reason(change))}")
     _print_warnings(state.warnings)
 
 
@@ -2115,6 +2129,44 @@ def _hold_reason(
             "`sqlsc get-latest --allow-drops` drops it here (--force re-adds the file)"
         )
     return "the repo changed it since your last sync; `sqlsc get-latest` applies it (--force commits the database's)"
+
+
+def _script_holds(change: Change) -> bool:
+    """Would `script` throw away a change on the repo's side? A file the repo moved
+    (REPO or BOTH), and a file with no object in the database that the database did
+    not drop since the last sync: a hand-written or pulled file with no sync record
+    is UNKNOWN, and deleting it would lose work git may not have."""
+    if not change.from_database:
+        return True
+    return change.action == DELETED and change.origin != DATABASE
+
+
+def _script_hold_reason(change: Change) -> str:
+    """Why script leaves an object's file alone."""
+    if change.origin == BOTH:
+        return (
+            "changed in the database and in the repo since your last sync; "
+            "diff it, then `sqlsc script --force` writes the database's version"
+        )
+    if change.action == DELETED and change.origin == UNKNOWN:
+        return (
+            "a file with no sync record and no object in the database; `sqlsc get-latest` creates it "
+            "(`sqlsc script --force` deletes the file)"
+        )
+    if change.action == DELETED:
+        return (
+            "in the repo but never applied here; `sqlsc get-latest` creates it "
+            "(`sqlsc script --force` deletes the file)"
+        )
+    if change.action == NEW:
+        return (
+            "the repo dropped it since your last sync; "
+            "`sqlsc get-latest --allow-drops` drops it here (`sqlsc script --force` writes the file back)"
+        )
+    return (
+        "the repo changed it since your last sync; `sqlsc get-latest` applies it "
+        "(`sqlsc script --force` overwrites the file with the database's version)"
+    )
 
 
 def _keep_reason(change: Change) -> str:
