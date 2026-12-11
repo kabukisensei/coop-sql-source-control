@@ -70,6 +70,19 @@ namespace CoopSqlSourceControl.Core.Tests
         }
 
         [Fact]
+        public void ANullCompletenessIsReadAsCompleteAndAnIncompleteOneWithoutReasonsIsNot()
+        {
+            var json = Status(string.Empty, "null");
+            Assert.True(StatusReport.IsComplete(json));
+            Assert.StartsWith("The repo matches dev.", StatusReport.Describe("dev", json));
+
+            json = Status(string.Empty, @"{""complete"": false}");
+            Assert.False(StatusReport.IsComplete(json));
+            Assert.StartsWith("The comparison with dev is incomplete (sqlsc gave no reason).", StatusReport.Describe("dev", json));
+            Assert.Equal("The comparison is incomplete (sqlsc gave no reason):", StatusReport.Details(json));
+        }
+
+        [Fact]
         public void AReasonThisAddInDoesNotKnowStillMakesItIncomplete()
         {
             var json = Status(string.Empty, @"{""complete"": false, ""reasons"": [{""kind"": ""something_new"", ""detail"": ""x""}]}");
