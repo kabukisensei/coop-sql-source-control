@@ -376,9 +376,17 @@ def _git_config(root: Path, key: str) -> str:
 # --- the edit guard -------------------------------------------------------------------------
 
 GUARD_NAME = "sqlsc_guard"
+# RENAME is sp_rename's event: it raises no ALTER_* event, and a rename would leave the
+# lock row naming an object that no longer exists (#117). For an object its ObjectName is
+# the old name, so the lookup below finds the checkout as for an ALTER. For a column,
+# index or statistics rename ObjectName is that column, index or statistics and
+# TargetObjectName is its table, so those read the table, as CREATE_INDEX does: renaming a
+# column changes the table, and a column that shares a checked-out object's name is not
+# that object. `guard install` is CREATE OR ALTER, so running it again brings an
+# installed guard up to these events.
 GUARD_EVENTS = (
     "ALTER_TABLE, DROP_TABLE, ALTER_VIEW, DROP_VIEW, ALTER_PROCEDURE, DROP_PROCEDURE, "
-    "ALTER_FUNCTION, DROP_FUNCTION, ALTER_TRIGGER, DROP_TRIGGER, CREATE_INDEX, ALTER_INDEX, DROP_INDEX"
+    "ALTER_FUNCTION, DROP_FUNCTION, ALTER_TRIGGER, DROP_TRIGGER, CREATE_INDEX, ALTER_INDEX, DROP_INDEX, RENAME"
 )
 GUARD_SQL = f"""CREATE OR ALTER TRIGGER {GUARD_NAME} ON DATABASE
 FOR {GUARD_EVENTS}
@@ -389,7 +397,7 @@ BEGIN
     DECLARE @event xml = EVENTDATA();
     DECLARE @type nvarchar(128) = @event.value('(/EVENT_INSTANCE/ObjectType)[1]', 'nvarchar(128)');
     DECLARE @schema nvarchar(128) = @event.value('(/EVENT_INSTANCE/SchemaName)[1]', 'nvarchar(128)');
-    DECLARE @name nvarchar(128) = CASE WHEN @type = N'INDEX'
+    DECLARE @name nvarchar(128) = CASE WHEN @type IN (N'INDEX', N'COLUMN', N'STATISTICS')
         THEN @event.value('(/EVENT_INSTANCE/TargetObjectName)[1]', 'nvarchar(128)')
         ELSE @event.value('(/EVENT_INSTANCE/ObjectName)[1]', 'nvarchar(128)') END;
     DECLARE @owner varchar(256), @since datetime2(0);
