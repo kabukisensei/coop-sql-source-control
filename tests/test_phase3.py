@@ -189,7 +189,8 @@ def test_guard_stops_other_logins_changing_a_checked_out_object(tmp_path, server
         admin.cursor().execute(f"CREATE USER [{login}] FOR LOGIN [{login}]; ALTER ROLE db_owner ADD MEMBER [{login}]")
         assert sqlsc(config, "guard", "install")["installed"] is True
         assert sqlsc(config, "status")["changes"][0]["action"] == "new"  # the guard is not scripted
-        as_user(config, "alice@example.com", "checkout", "sales.vCustomerTotals")
+        checked_out = ("sales.vCustomerTotals", "sales.Customer", "sales.trCustomer_Touch")
+        as_user(config, "alice@example.com", "checkout", *checked_out)
 
         import pyodbc
 
@@ -208,12 +209,27 @@ def test_guard_stops_other_logins_changing_a_checked_out_object(tmp_path, server
         exists = "SELECT OBJECT_ID('sales.vCustomerTotals'), OBJECT_ID('sales.vRenamedByBob')"
         found, renamed = admin.cursor().execute(exists).fetchone()
         assert found is not None and renamed is None
+        # A column, index or trigger rename changes the checked-out table or trigger too.
+        for rename in (
+            "EXEC sp_rename 'sales.Customer.Notes', 'Remarks', 'COLUMN'",
+            "EXEC sp_rename 'sales.Customer.IX_Customer_Active', 'IX_RenamedByBob', 'INDEX'",
+            "EXEC sp_rename 'sales.trCustomer_Touch', 'trRenamedByBob'",
+        ):
+            with pytest.raises(pyodbc.Error, match="checked out by alice@example.com"):
+                bob.cursor().execute(rename)
+        assert admin.cursor().execute("SELECT COL_LENGTH('sales.Customer', 'Notes')").fetchone()[0] is not None
+        # A column that only shares a checked-out object's name is not that object.
+        bob.cursor().execute("CREATE TABLE sales.Scratch (vCustomerTotals int)")
+        bob.cursor().execute("EXEC sp_rename 'sales.Scratch.vCustomerTotals', 'Renamed', 'COLUMN'")
+        bob.cursor().execute("DROP TABLE sales.Scratch")
         bob.cursor().execute("ALTER VIEW sales.vAllTotals AS SELECT SUM(Total) AS Total FROM sales.vCustomerTotals")
         bob.close()
         # The login that checked it out may change it, and rename it.
         admin.cursor().execute("ALTER VIEW sales.vCustomerTotals AS SELECT 1 AS CustomerID, 0 AS Total")
         admin.cursor().execute("EXEC sp_rename 'sales.vCustomerTotals', 'vRenamedByAlice'")
         admin.cursor().execute("EXEC sp_rename 'sales.vRenamedByAlice', 'vCustomerTotals'")
+        admin.cursor().execute("EXEC sp_rename 'sales.Customer.Notes', 'Remarks', 'COLUMN'")
+        admin.cursor().execute("EXEC sp_rename 'sales.Customer.Remarks', 'Notes', 'COLUMN'")
         assert sqlsc(config, "guard", "remove")["installed"] is False
     finally:
         admin.cursor().execute(f"DROP USER IF EXISTS [{login}]")
@@ -234,3 +250,8 @@ def test_the_guard_listens_for_sp_rename():
     events = [e.strip() for e in GUARD_EVENTS.split(",")]
     assert "RENAME" in events
     assert f"FOR {GUARD_EVENTS}\n" in GUARD_SQL
+
+
+def test_the_guard_reads_a_renamed_column_as_its_table():
+    """A column rename's ObjectName is the column and TargetObjectName its table (#117)."""
+    assert "WHEN @type IN (N'INDEX', N'COLUMN', N'STATISTICS')" in GUARD_SQL
