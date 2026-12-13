@@ -32,7 +32,10 @@ coop-agent and CI always agree.
   repo moved, and Get latest what it kept because the database did (see
   *Working as a team* in the main README for every rule). When the repo has migration scripts the
   database has not run, the status line says so and Get latest's question
-  names them. When Get latest fails, the status line says what that left on the
+  names them. When sqlsc could not compare everything (an object type it could
+  not read, a file with merge conflict markers, a migration history it could
+  not read), the status line says the comparison is incomplete instead of that
+  the repo matches, and Output lists why. When Get latest fails, the status line says what that left on the
   database: everything rolled back, or what stays applied (the steps a target
   without transactions ran before the failure, "before" migration scripts that
   committed ahead of it) and what was not applied; when sqlsc gave no answer
