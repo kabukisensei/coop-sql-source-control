@@ -1,0 +1,95 @@
+"""Regression tests for the 2026-12-14 review.
+
+`.sqlsc/` is not in git, so a fresh clone (or a working copy before its first sync with
+a target) has no sync record: an object that differs on the two sides then has no known
+side (UNKNOWN). `sqlsc script` with no objects named wrote the database's version over
+it, hand edit or not. Now it holds every difference the database is not known to have
+made; naming the object, or --force, still writes the database's side.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+
+from coop_sqlsc.compare import CHANGED
+from coop_sqlsc.sync import UNKNOWN
+
+from .test_review_2026_12_11 import HAND_EDIT
+from .test_unread_objects import (
+    VIEW,
+    Repo,
+    repo,  # noqa: F401  (the faked database and git repo fixture)
+    run,
+    view_file,
+)
+
+MATCH = "the repo already matches the database"
+
+
+def _fresh_clone(r: Repo) -> None:
+    """What a fresh clone has: the files, and no sync record (`.sqlsc/` is gitignored)."""
+    shutil.rmtree(r / ".sqlsc")
+
+
+def test_script_without_a_sync_record_leaves_a_hand_edit_and_says_why(repo):  # noqa: F811
+    view_file(repo).write_text(HAND_EDIT, encoding="utf-8")
+    _fresh_clone(repo)
+
+    result = run(repo, "--json", "script")
+    assert result.exit_code == 0, result.output
+    out = json.loads(result.output)
+    assert out["files"] == []
+    (held,) = out["held_back"]
+    assert (held["object"], held["action"], held["origin"]) == (VIEW.display, CHANGED, UNKNOWN)
+    assert "no sync record" in held["reason"] and "cannot tell which side changed" in held["reason"]
+    assert "sqlsc script <object>" in held["reason"] and "--force" in held["reason"]
+    assert view_file(repo).read_text(encoding="utf-8") == HAND_EDIT, "the hand edit survives"
+
+    # The run above wrote a record for the objects that match; the view still has none.
+    text = run(repo, "script")
+    assert text.exit_code == 0, text.output
+    said = " ".join(text.output.split())
+    assert said.count("Left ") == 1 and "vT" in said and "no sync record" in said
+    assert MATCH not in said and "is a change on the repo's side" not in said, "neither is known"
+    assert view_file(repo).read_text(encoding="utf-8") == HAND_EDIT
+
+
+def test_script_without_a_sync_record_writes_the_object_named(repo):  # noqa: F811
+    view_file(repo).write_text(HAND_EDIT, encoding="utf-8")
+    _fresh_clone(repo)
+    out = json.loads(run(repo, "--json", "script", "dbo.vT").output)
+    assert [f["object"] for f in out["files"]] == [VIEW.display] and out["held_back"] == []
+    assert "Flag" not in view_file(repo).read_text(encoding="utf-8")
+    assert repo.sync_has(VIEW), "written from the database, so the two sides are in sync"
+
+
+def test_script_force_without_a_sync_record_writes_the_database_side(repo):  # noqa: F811
+    view_file(repo).write_text(HAND_EDIT, encoding="utf-8")
+    _fresh_clone(repo)
+    out = json.loads(run(repo, "--json", "script", "--force").output)
+    assert [f["object"] for f in out["files"]] == [VIEW.display] and out["held_back"] == []
+    assert "Flag" not in view_file(repo).read_text(encoding="utf-8")
+
+
+def test_script_without_a_sync_record_and_matching_files_holds_nothing(repo):  # noqa: F811
+    before = view_file(repo).read_text(encoding="utf-8")
+    _fresh_clone(repo)
+    out = json.loads(run(repo, "--json", "script").output)
+    assert out["files"] == [] and out["held_back"] == []
+    assert view_file(repo).read_text(encoding="utf-8") == before
+    assert repo.sync_has(VIEW), "seen matching, so recorded"
+
+    _fresh_clone(repo)
+    text = run(repo, "script")
+    assert text.exit_code == 0 and MATCH in text.output and "Left " not in text.output
+
+
+def test_script_without_a_sync_record_still_writes_an_object_the_repo_lacks(repo):  # noqa: F811
+    # The first `script` into an empty folder: every object is new, and new in the database.
+    before = view_file(repo).read_text(encoding="utf-8")
+    view_file(repo).unlink()
+    _fresh_clone(repo)
+    out = json.loads(run(repo, "--json", "script").output)
+    assert [f["object"] for f in out["files"]] == [VIEW.display] and out["held_back"] == []
+    assert view_file(repo).read_text(encoding="utf-8") == before
