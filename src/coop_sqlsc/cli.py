@@ -543,6 +543,13 @@ def script(opts: Opts, objects: tuple[str, ...], target_name: str | None, dry_ru
             console.print("[yellow]![/] Nothing written; every difference was left as it is (reasons below).")
         else:
             console.print("[yellow]![/] Nothing written; every difference is a change on the repo's side.")
+    elif not changes and state.incomplete:
+        # Nothing found to write is not a match when part of the database was not read (#109).
+        console.print(
+            f"[yellow]![/] Nothing was written. The comparison is incomplete ({_incomplete_text(state.incomplete)}). "
+            f"No difference was found in the {len(state.db)} objects that were compared, which does not show that "
+            "the repo and the database are the same."
+        )
     elif not changes:
         console.print("[green]✓[/] Nothing to write; the repo already matches the database.")
     else:

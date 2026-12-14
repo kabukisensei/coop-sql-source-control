@@ -9,6 +9,9 @@ made; naming the object, or --force, still writes the database's side.
 The reason script gave for a conflict (BOTH) said naming the object "writes the
 database's version" even when the database's side is a drop (the file is deleted) or
 the repo's side is a deleted file (the file is written back).
+
+And with nothing to write, script said "the repo already matches the database" even
+when part of the database could not be read, which that run cannot know.
 """
 
 from __future__ import annotations
@@ -16,17 +19,22 @@ from __future__ import annotations
 import json
 import shutil
 
+import pytest
+
 from coop_sqlsc import catalog
 from coop_sqlsc.compare import CHANGED, DELETED, NEW
 from coop_sqlsc.sync import BOTH, UNKNOWN
 
 from .test_review_2026_12_11 import HAND_EDIT
+from .test_unread_catalog import HEALTHY
 from .test_unread_objects import (
     VIEW,
     Repo,
     repo,  # noqa: F401  (the faked database and git repo fixture)
     run,
     view_file,
+    with_view,
+    without_view_definition,
 )
 
 MATCH = "the repo already matches the database"
@@ -149,3 +157,34 @@ def test_script_still_says_it_writes_the_database_version_of_a_two_sided_edit(re
     (held,) = json.loads(run(repo, "--json", "script").output)["held_back"]
     assert (held["action"], held["origin"]) == (CHANGED, BOTH)
     assert "`sqlsc script <object>` writes the database's version" in held["reason"]
+
+
+# --- nothing to write is not "the repo matches" when the read was incomplete ----------------
+
+
+@pytest.mark.parametrize(
+    "rows, reason",
+    [
+        (without_view_definition(HEALTHY, "null"), "1 object(s) not read"),  # a tracked view, held
+        (with_view(HEALTHY, "vHidden", None), "1 object(s) not read"),  # one the repo does not have
+    ],
+)
+def test_script_with_an_incomplete_read_does_not_say_the_repo_matches(repo, rows, reason):  # noqa: F811
+    complete = json.loads(run(repo, "--json", "script").output)
+    before = view_file(repo).read_text(encoding="utf-8")
+    repo.rows = rows
+
+    text = run(repo, "script")
+    assert text.exit_code == 0, text.output
+    said = " ".join(text.output.split())
+    assert "matches" not in said
+    assert "Nothing was written" in said and f"The comparison is incomplete ({reason})" in said
+    assert "does not show that the repo and the database are the same" in said
+
+    result = run(repo, "--json", "script")
+    assert result.exit_code == 0, result.output
+    out = json.loads(result.output)
+    assert set(out) == set(complete), "the JSON keeps its shape"
+    assert out["files"] == [] and out["held_back"] == []
+    assert any("SQL Server returned no definition" in w for w in out["warnings"]), "the warnings carry the reason"
+    assert view_file(repo).read_text(encoding="utf-8") == before
