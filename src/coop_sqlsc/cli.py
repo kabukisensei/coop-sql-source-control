@@ -492,7 +492,11 @@ def diff(opts: Opts, objects: tuple[str, ...], target_name: str | None, context:
 @click.argument("objects", nargs=-1)
 @click.option("--target", "-t", "target_name", help="Target to read (default from sqlsc.yml).")
 @click.option("--dry-run", is_flag=True, help="Show what would be written without touching files.")
-@click.option("--force", is_flag=True, help="Also overwrite or delete files the repo changed since the last sync.")
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Also overwrite or delete files the repo changed since the last sync, or that have no sync record yet.",
+)
 @click.pass_obj
 def script(opts: Opts, objects: tuple[str, ...], target_name: str | None, dry_run: bool, force: bool) -> None:
     """Write the database's objects into the repo folder (new, changed and deleted files).
@@ -500,7 +504,9 @@ def script(opts: Opts, objects: tuple[str, ...], target_name: str | None, dry_ru
     With no objects named, a file the repo changed since the last sync (a hand edit, a
     teammate's file, a file with no object in the database) is left alone, as commit
     leaves it, unless --force: writing the database's version would throw that edit
-    away. Naming an object is the decision that the database's side wins."""
+    away. So is every file that differs while there is no sync record yet (a fresh
+    clone): sqlsc cannot tell which side changed. Naming an object is the decision
+    that the database's side wins."""
     state = _read_state(opts, target_name)
     if not dry_run:
         _refuse_other_layout(opts, state)
@@ -533,7 +539,17 @@ def script(opts: Opts, objects: tuple[str, ...], target_name: str | None, dry_ru
         return
     _print_header(state)
     if not changes and held_back:
-        console.print("[yellow]![/] Nothing written; every difference is a change on the repo's side.")
+        if any(c.origin == UNKNOWN for c in held_back):
+            console.print("[yellow]![/] Nothing written; every difference was left as it is (reasons below).")
+        else:
+            console.print("[yellow]![/] Nothing written; every difference is a change on the repo's side.")
+    elif not changes and state.incomplete:
+        # Nothing found to write is not a match when part of the database was not read (#109).
+        console.print(
+            f"[yellow]![/] Nothing was written. The comparison is incomplete ({_incomplete_text(state.incomplete)}). "
+            f"No difference was found in the {len(state.db)} objects that were compared, which does not show that "
+            "the repo and the database are the same."
+        )
     elif not changes:
         console.print("[green]✓[/] Nothing to write; the repo already matches the database.")
     else:
@@ -2133,17 +2149,20 @@ def _hold_reason(
 
 
 def _script_holds(change: Change) -> bool:
-    """Would `script` throw away a change on the repo's side? A file the repo moved
-    (REPO or BOTH), and a file with no object in the database that the database did
-    not drop since the last sync: a hand-written or pulled file with no sync record
-    is UNKNOWN, and deleting it would lose work git may not have."""
-    if not change.from_database:
-        return True
-    return change.action == DELETED and change.origin != DATABASE
+    """Would `script` throw away a change on the repo's side? Every difference the
+    database is not known to have made: one the repo made (REPO or BOTH; a new file
+    with no sync record and no object in the database is REPO, see SyncRecord.origin),
+    and one whose side is UNKNOWN. With no sync record yet (a fresh clone: `.sqlsc/`
+    is not in git) an object that differs on the two sides is UNKNOWN, and writing
+    the database's version would lose a hand edit git may not have."""
+    return change.origin != DATABASE
 
 
 def _script_hold_reason(change: Change) -> str:
     """Why script leaves an object's file alone."""
+    if change.origin == BOTH and change.action != CHANGED:
+        does = "deletes the file" if change.action == DELETED else "writes the file back"
+        return f"{_both_text(change)}; diff it, then `sqlsc script <object>` {does}"
     if change.origin == BOTH:
         return (
             "changed in the database and in the repo since your last sync; "
@@ -2153,6 +2172,13 @@ def _script_hold_reason(change: Change) -> str:
         return (
             "a file with no sync record and no object in the database; `sqlsc get-latest` creates it "
             "(`sqlsc script <object>` deletes the file)"
+        )
+    if change.origin == UNKNOWN:
+        does = "writes the file" if change.action == NEW else "writes the database's version"
+        return (
+            "not seen in sync on this target before (no sync record yet, as in a fresh clone), so sqlsc cannot "
+            f"tell which side changed; diff it, then `sqlsc script <object>` {does} (--force writes every "
+            "difference), or `sqlsc get-latest` applies the repo's side instead"
         )
     if change.action == DELETED:
         return (
