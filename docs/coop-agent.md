@@ -24,8 +24,11 @@ coop-agent calls standalone tools by shelling out and reading JSON, the way its
   protected target (prod); `deploy` changes one only with `--confirm <target>`,
   which the agent passes only after the user approves that release. `--dry-run`
   and `--output` on either show the script without running it.
-- `script` with no objects named leaves a file the repo changed since the last
-  sync, as `commit` does, and lists it under `held_back` with the reason.
+- `script` with no objects named leaves a file when the sync record shows the
+  repo side changed since the last sync, as `commit` does, and lists it under
+  `held_back` with the reason. With no sync record yet (a fresh clone), it holds
+  every file that differs (`origin` `unknown`) the same way; an object the repo
+  has no file for is still written.
   Scripting the object by name (or `--force`) writes the database's version; an
   agent does that only after the user says the database's side wins.
 - `commit` also commits `sqlsc.yml`, `.gitattributes`, `.gitignore` and the
@@ -57,6 +60,9 @@ coop-agent calls standalone tools by shelling out and reading JSON, the way its
   same trailer on its own.
 - `checkout`, `checkin`, `unlock` and `guard` write only to the `sqlsc` schema
   (the lock table and the guard trigger); `checkin` also makes a git commit.
+  The guard stops a second login's `ALTER`, `DROP`, index change or `sp_rename`
+  on a checked-out object; for `sp_rename` that covers tables, views, procedures,
+  functions, columns, indexes and statistics, and does not cover table constraints.
   A checkout that clashes returns `"ok": false` with the owner in `conflicts`
   and exit code 1.
 
