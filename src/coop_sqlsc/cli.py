@@ -2153,6 +2153,9 @@ def _script_holds(change: Change) -> bool:
 
 def _script_hold_reason(change: Change) -> str:
     """Why script leaves an object's file alone."""
+    if change.origin == BOTH and change.action != CHANGED:
+        does = "deletes the file" if change.action == DELETED else "writes the file back"
+        return f"{_both_text(change)}; diff it, then `sqlsc script <object>` {does}"
     if change.origin == BOTH:
         return (
             "changed in the database and in the repo since your last sync; "

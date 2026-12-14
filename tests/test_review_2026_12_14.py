@@ -5,6 +5,10 @@ a target) has no sync record: an object that differs on the two sides then has n
 side (UNKNOWN). `sqlsc script` with no objects named wrote the database's version over
 it, hand edit or not. Now it holds every difference the database is not known to have
 made; naming the object, or --force, still writes the database's side.
+
+The reason script gave for a conflict (BOTH) said naming the object "writes the
+database's version" even when the database's side is a drop (the file is deleted) or
+the repo's side is a deleted file (the file is written back).
 """
 
 from __future__ import annotations
@@ -12,8 +16,9 @@ from __future__ import annotations
 import json
 import shutil
 
-from coop_sqlsc.compare import CHANGED
-from coop_sqlsc.sync import UNKNOWN
+from coop_sqlsc import catalog
+from coop_sqlsc.compare import CHANGED, DELETED, NEW
+from coop_sqlsc.sync import BOTH, UNKNOWN
 
 from .test_review_2026_12_11 import HAND_EDIT
 from .test_unread_objects import (
@@ -93,3 +98,54 @@ def test_script_without_a_sync_record_still_writes_an_object_the_repo_lacks(repo
     out = json.loads(run(repo, "--json", "script").output)
     assert [f["object"] for f in out["files"]] == [VIEW.display] and out["held_back"] == []
     assert view_file(repo).read_text(encoding="utf-8") == before
+
+
+# --- a conflict that is a drop on one side is said the way it happened ----------------------
+
+
+def test_script_says_it_deletes_the_file_of_an_object_dropped_and_edited(repo):  # noqa: F811
+    view_file(repo).write_text(HAND_EDIT, encoding="utf-8")
+    repo.rows = {
+        **repo.rows,
+        catalog.OBJECTS_SQL: [r for r in repo.rows[catalog.OBJECTS_SQL] if r[0] != 2],
+        catalog.MODULES_SQL: [],
+    }
+    out = json.loads(run(repo, "--json", "script").output)
+    (held,) = out["held_back"]
+    assert (held["object"], held["action"], held["origin"]) == (VIEW.display, DELETED, BOTH)
+    assert "dropped from the database and changed in the repo since your last sync" in held["reason"]
+    assert "`sqlsc script <object>` deletes the file" in held["reason"]
+    assert "writes the database's version" not in held["reason"]
+    assert view_file(repo).read_text(encoding="utf-8") == HAND_EDIT
+
+    assert json.loads(run(repo, "--json", "script", "dbo.vT").output)["held_back"] == []
+    assert not view_file(repo).exists(), "naming it does what the reason said"
+
+
+def test_script_says_it_writes_back_the_file_of_an_object_changed_and_deleted(repo):  # noqa: F811
+    view_file(repo).unlink()
+    repo.rows = {
+        **repo.rows,
+        catalog.MODULES_SQL: [(2, "CREATE VIEW dbo.vT AS SELECT Id, 2 AS Db FROM dbo.T", True, True)],
+    }
+    out = json.loads(run(repo, "--json", "script").output)
+    (held,) = out["held_back"]
+    assert (held["object"], held["action"], held["origin"]) == (VIEW.display, NEW, BOTH)
+    assert "changed in the database and deleted from the repo since your last sync" in held["reason"]
+    assert "`sqlsc script <object>` writes the file back" in held["reason"]
+    assert "writes the database's version" not in held["reason"]
+    assert not view_file(repo).exists()
+
+    assert json.loads(run(repo, "--json", "script", "dbo.vT").output)["held_back"] == []
+    assert "2 AS Db" in view_file(repo).read_text(encoding="utf-8"), "naming it does what the reason said"
+
+
+def test_script_still_says_it_writes_the_database_version_of_a_two_sided_edit(repo):  # noqa: F811
+    view_file(repo).write_text(HAND_EDIT, encoding="utf-8")
+    repo.rows = {
+        **repo.rows,
+        catalog.MODULES_SQL: [(2, "CREATE VIEW dbo.vT AS SELECT Id, 2 AS Db FROM dbo.T", True, True)],
+    }
+    (held,) = json.loads(run(repo, "--json", "script").output)["held_back"]
+    assert (held["action"], held["origin"]) == (CHANGED, BOTH)
+    assert "`sqlsc script <object>` writes the database's version" in held["reason"]
