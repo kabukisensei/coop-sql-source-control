@@ -2,7 +2,8 @@
 
 A repo linked to a database has an `sqlsc.yml` at its root:
 
-    folder: database      # object scripts live here, relative to this file
+    folder: Shop          # object scripts live here, relative to this file; `sqlsc init`
+                          # names it after the database, and left out it is `database`
     layout: type          # optional: `type` (Tables/dbo.Customer.sql, the default) or
                           # `schema` (dbo/Tables/Customer.sql, what SSMS and SqlPackage
                           # write); left out, the files in the folder decide
@@ -301,6 +302,57 @@ def _fill_fabric_server(name: str, raw: dict[str, Any]) -> None:
         ) from exc
 
 
+OLD_FOLDER = "database"  # what a sqlsc.yml with no `folder:` means, and what init used to name every repo
+FOLDER_NAME_LIMIT = 64
+_FOLDER_FORBIDDEN = frozenset('<>:"/\\|?*')  # what Windows does not allow in a name
+_DEVICE_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL", *(f"COM{n}" for n in range(10)), *(f"LPT{n}" for n in range(10))]
+)
+
+
+def folder_name_for(database: str) -> str:
+    """The scripts folder `sqlsc init` gives a new repo: the database's name, as far as it
+    can be a folder name on every platform. Characters Windows forbids and control
+    characters are dropped, as are dots, spaces and dashes at the start (a hidden folder,
+    or a name git would read as an option) and dots and spaces at the end (Windows drops
+    them itself); it is cut to FOLDER_NAME_LIMIT characters. A name with nothing usable
+    left, or one of Windows's device names (CON, NUL, COM1, ...), gives `database`."""
+    kept = "".join(ch for ch in database if ch not in _FOLDER_FORBIDDEN and ch.isprintable())
+    kept = kept.lstrip(". -")[:FOLDER_NAME_LIMIT].rstrip(". ")
+    if not kept or kept.split(".")[0].strip().upper() in _DEVICE_NAMES:
+        return OLD_FOLDER
+    return kept
+
+
+def folder_for_init(path: Path, target: str, entry: dict[str, Any] | None, has_scripts: Any) -> str:
+    """The scripts folder for the repo `init` is linking at `path` (its sqlsc.yml) when no
+    --folder was given. A repo that already has its scripts keeps where they are: the
+    folder an sqlsc.yml being replaced names, or `database`, when `has_scripts(folder)`.
+    Only a new repo is named after the target's database (see folder_name_for), which is
+    `entry`'s, or coop's contract entry for `target` when init borrows its targets."""
+    root = path.parent
+    current = ""
+    if path.is_file():
+        try:
+            current = _text(_read_yaml(path).get("folder")) or OLD_FOLDER
+        except (ConfigError, OSError, UnicodeDecodeError):
+            current = ""
+    for existing in dict.fromkeys(filter(None, [current, OLD_FOLDER])):
+        if has_scripts(root / existing):
+            return existing
+    database = _text((entry or {}).get("database"))
+    coop = None if entry else find_coop_contract(root)
+    if coop is not None:
+        try:
+            borrowed = _mapping(_read_yaml(coop).get("sql_targets"), "sql_targets").get(target)
+        except (ConfigError, OSError, UnicodeDecodeError):
+            borrowed = None
+        database = _text(borrowed.get("database")) if isinstance(borrowed, dict) else ""
+    if database.upper().startswith("TODO"):
+        database = ""
+    return folder_name_for(database)
+
+
 def find_config(start: Path | None = None) -> Path | None:
     here = (start or Path.cwd()).resolve()
     for folder in (here, *here.parents):
@@ -364,7 +416,7 @@ def write_new(
 ) -> None:
     lines = [
         "# coop-sql-source-control: links this repo to a database.",
-        f"folder: {folder}",
+        f"folder: {_yaml_text(folder)}",
     ]
     if layout:
         lines.append(f"layout: {layout}")
@@ -421,6 +473,13 @@ def _schema_list(value: Any, what: str) -> frozenset[str]:
 
 def _text(value: Any) -> str:
     return str(value).strip() if value is not None else ""
+
+
+def _yaml_text(value: str) -> str:
+    """A string as one YAML scalar on one line: plain when it reads back as itself
+    (`database`, `Sales DB`), quoted when it would not (`true`, `2024`, `a #b`)."""
+    dumped = yaml.safe_dump(value, default_flow_style=True, width=1_000_000, allow_unicode=True)
+    return dumped.strip().removesuffix("...").strip()
 
 
 def _yaml_scalar(value: Any) -> str:

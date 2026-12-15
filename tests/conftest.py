@@ -82,3 +82,17 @@ def _default_layout():
 
     yield
     layout.use_layout(layout.TYPE_LAYOUT)
+
+
+@pytest.fixture(autouse=True)
+def _init_folder_of_older_tests(request, monkeypatch):
+    """`sqlsc init` names a new repo's scripts folder after its database. The tests written
+    before that run `init` with no --folder and then look in `database/`; for them init
+    still chooses `database`, exactly as if each had passed `--folder database`, so what
+    they check has not moved. A module that tests the naming itself sets
+    `INIT_NAMES_THE_FOLDER = True` and gets the real choice (see test_init_folder.py)."""
+    if getattr(request.module, "INIT_NAMES_THE_FOLDER", False):
+        return
+    from coop_sqlsc import config
+
+    monkeypatch.setattr(config, "folder_for_init", lambda *args, **kwargs: config.OLD_FOLDER)

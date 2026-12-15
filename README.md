@@ -60,11 +60,18 @@ save is not a change in git); the first `commit` commits them (and `.gitignore`)
 with the objects. Inside a repo that has coop's `.coop/project.yml`, `sqlsc init` with no
 options uses the contract's `sql_targets` (dev, test, prod) as they are.
 
+In a new repo the scripts folder is named after the database: the example above
+puts the objects in `Sales/` and writes `folder: Sales` in `sqlsc.yml`. Characters
+a folder name cannot have are dropped, and a database with no usable name gets
+`database`. `--folder NAME` picks any other folder. A repo that already has its
+scripts keeps them where they are: `init` stays with a `database` folder that
+holds scripts, and an `sqlsc.yml` with no `folder:` line still means `database`.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `sqlsc init` | Links the repo to a database by writing `sqlsc.yml`; `--schema NAME` and `--exclude-schema NAME` (each repeatable) write the schema filter (see *Schemas*); `--layout schema\|type` picks the file layout (see *Repo layout*; default: what the folder already holds, `schema` for an empty one); `--sqlproj` also writes the SQL project (see *Compile check*) |
+| `sqlsc init` | Links the repo to a database by writing `sqlsc.yml`; `--schema NAME` and `--exclude-schema NAME` (each repeatable) write the schema filter (see *Schemas*); `--layout schema\|type` picks the file layout (see *Repo layout*; default: what the folder already holds, `schema` for an empty one); `--folder NAME` picks the scripts folder (default: the database's name for a new repo); `--sqlproj` also writes the SQL project (see *Compile check*) |
 | `sqlsc sqlproj` | Writes a SQL project over the scripts folder so `dotnet build` compiles the repo (see *Compile check*); `--name`, `--force` |
 | `sqlsc targets` | Lists the databases the repo can talk to |
 | `sqlsc status` | Lists objects that are new, changed or deleted in the database compared with the repo, plus object files written but not committed yet (from `script`, `data add` or an applied edit), which side changed (see *Which side changed*) and who has each checked out (`mine` in `--json`); `--exit-code` exits 1 when anything differs, and 3 when the comparison was incomplete, whether or not anything differs (see *Drift and permissions*) |
@@ -117,7 +124,8 @@ environment variable) overrides it, for an agent or a shared machine.
 `sqlsc.yml`:
 
 ```yaml
-folder: database          # object scripts, relative to this file
+folder: Sales             # object scripts, relative to this file; init names it after the
+                          # database, and without this line it is `database`
 layout: schema            # schema (dbo/Tables/Customer.sql, what SSMS writes; init's default)
                           # or type (Tables/dbo.Customer.sql); see Repo layout
 target: dev               # used when a command names none
@@ -531,7 +539,7 @@ in `Migrations/` next to the object folders, one file each, named so they sort
 in the order they should run:
 
 ```powershell
-sqlsc migrations add backfill-region          # database/Migrations/20261020103000_backfill-region.sql
+sqlsc migrations add backfill-region          # Sales/Migrations/20261020103000_backfill-region.sql
 sqlsc migrations add widen-code --before      # the same, run before the structural changes
 sqlsc migrations -t test                      # which scripts test has run, which are pending
 ```
@@ -579,7 +587,7 @@ Two layouts, one per repo. `type` is the older shape, the one Redgate SQL Source
 Control uses (sqlsc's default before 1.0.16):
 
 ```
-database/
+Sales/
   Migrations/20261020103000_backfill-region.sql
   Security/Schemas/sales.sql
   Tables/sales.Customer.sql
@@ -597,7 +605,7 @@ Visual Studio database projects write (checked against SSMS 22, DacFx 170), so a
 repo one of them started works as it is:
 
 ```
-database/
+Sales/
   Migrations/20261020103000_backfill-region.sql
   Security/sales.sql
   sales/Tables/Customer.sql          (its DML triggers follow the table, after GO)

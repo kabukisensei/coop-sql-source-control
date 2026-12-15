@@ -171,7 +171,9 @@ def main(ctx: click.Context, as_json: bool, config_path: Path | None) -> None:
 
 @main.command()
 @click.option(
-    "--folder", default="database", show_default=True, help="Folder for object scripts, relative to the repo."
+    "--folder",
+    help="Folder for object scripts, relative to the repo. Default: the database's name for a new repo "
+    "(`database` when it has none usable); a repo that already has its scripts keeps their folder.",
 )
 @click.option("--target", "target_name", default="dev", show_default=True, help="Name of the default target.")
 @click.option("--kind", type=click.Choice(list(KINDS)), help="Kind of database (skip to use coop's sql_targets).")
@@ -201,7 +203,7 @@ def main(ctx: click.Context, as_json: bool, config_path: Path | None) -> None:
 @click.pass_obj
 def init(
     opts: Opts,
-    folder: str,
+    folder: str | None,
     layout: str | None,
     target_name: str,
     kind: str | None,
@@ -238,6 +240,13 @@ def init(
                 "(or run this inside a repo that has coop's .coop/project.yml).",
             )
     filters = {k: list(v) for k, v in (("schemas", schemas), ("exclude_schemas", exclude_schemas)) if v}
+    # A new repo's scripts folder is named after its database (Aaron, 2026-12): a repo
+    # called Sales with a folder called Sales reads better than one called `database`.
+    # Scripts that are already somewhere stay there, and --folder always wins.
+    if folder is None:
+        folder = config_mod.folder_for_init(
+            path, target_name, entry, lambda candidate: bool(layout_mod.sql_files(candidate))
+        )
     # A folder that already holds object files keeps their layout; an empty one gets the
     # `schema` layout SSMS, SqlPackage and Fabric write (Aaron, 2026-11-05), so a repo
     # sqlsc starts and one SSMS starts look the same. The key is always written, so the
