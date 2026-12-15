@@ -25,8 +25,8 @@ namespace CoopSqlSourceControl.Core
             var changes = ChangeInfo.ListFrom(status);
             var pending = MigrationInfo.PendingFrom(status);
             var warnings = (status?["warnings"] as JArray)?.Select(w => w.ToString()).ToList() ?? new List<string>();
-            // The legacy warning can include raw driver text. When there is a banner,
-            // show only the sanitized reason from checkouts.message for that failure.
+            // checkouts.message already gives the same reason. When there is a banner,
+            // drop the legacy warning to avoid showing it twice.
             if (warnings.Count > 0 && CheckoutsBanner.For(Checkouts(status)) != null)
             {
                 warnings.RemoveAll(w => w.StartsWith("Checkouts could not be read:", StringComparison.Ordinal)
