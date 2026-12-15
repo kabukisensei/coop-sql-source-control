@@ -47,7 +47,7 @@ from .compare import (
     summarize,
 )
 from .config import KINDS, ConfigError
-from .connect import ConnectError, open_connection
+from .connect import ConnectError, open_connection, scrub_secrets
 from .deploy import GUARDED_KINDS, Plan, apply, build_plan, migration_steps
 from .layout import (
     delete_object,
@@ -110,12 +110,27 @@ def emit(opts: Opts, payload: dict[str, Any]) -> None:
         sys.stdout.write(json.dumps({"ok": True, **payload}, indent=2) + "\n")
 
 
-def fail(opts: Opts, kind: str, message: str) -> None:
+def fail(opts: Opts, kind: str, message: str, *, code: str = "", target: str = "", action: str = "") -> None:
+    """Reports a problem and exits 2. `code` (an Entra error code), `target` (the target's
+    name) and `action` (what fixes it, e.g. "sign_in") join the JSON error when known."""
+    message = scrub_secrets(message)
     if opts.as_json:
-        sys.stdout.write(json.dumps({"ok": False, "error": {"kind": kind, "message": message}}, indent=2) + "\n")
+        error = {"kind": kind, "message": message}
+        error.update({key: value for key, value in (("code", code), ("target", target), ("action", action)) if value})
+        sys.stdout.write(json.dumps({"ok": False, "error": error}, indent=2) + "\n")
     else:
         err_console.print(f"[bold red]✗[/] {escape(message)}")
     sys.exit(2)
+
+
+def fail_connect(opts: Opts, exc: Exception) -> None:
+    """Reports a target that could not be opened. A ConnectError names its own kind
+    (`connect`, or `sign_in_required`, `azure_cli_unavailable`, `database_access_denied`
+    where that is certain) with the Entra code and target; a ConfigError raised while
+    connecting (a password that is not set) stays `connect`."""
+    if isinstance(exc, ConnectError):
+        fail(opts, exc.kind, str(exc), code=exc.code, target=exc.target, action=exc.action)
+    fail(opts, "connect", str(exc))
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
@@ -1020,7 +1035,7 @@ def run_update(
                 finally:
                     conn.close()
         except (ConfigError, ConnectError) as exc:
-            fail(opts, "connect", str(exc))
+            fail_connect(opts, exc)
             raise
         remaining = _filter(compare(after, state.folder, state.sync, held=set(state.unread)), objects)
         state.sync.save()
@@ -1035,7 +1050,7 @@ def run_update(
             finally:
                 conn.close()
         except (ConfigError, ConnectError) as exc:
-            fail(opts, "connect", str(exc))
+            fail_connect(opts, exc)
             raise
         recorded = not result.failed
 
@@ -1147,7 +1162,7 @@ def _run_before_migrations(opts: Opts, state: State, plan: Plan):
             finally:
                 conn.close()
     except (ConfigError, ConnectError) as exc:
-        fail(opts, "connect", str(exc))
+        fail_connect(opts, exc)
         raise
     return result
 
@@ -1466,7 +1481,7 @@ def guard(opts: Opts, action: str, target_name: str | None) -> None:
     try:
         conn = open_connection(target)
     except (ConfigError, ConnectError) as exc:
-        fail(opts, "connect", str(exc))
+        fail_connect(opts, exc)
         raise
     try:
         cur = conn.cursor()
@@ -1533,7 +1548,7 @@ class _LockSessionContext:
         try:
             self.conn = open_connection(target)
         except (ConfigError, ConnectError) as exc:
-            fail(opts, "connect", str(exc))
+            fail_connect(opts, exc)
             raise
         store = LockStore(self.conn, transactional=target.kind in locks.TRANSACTIONAL_KINDS)
         return LockSession(
@@ -1615,7 +1630,7 @@ def _resolve(
         try:
             conn = open_connection(target)
         except (ConfigError, ConnectError) as exc:
-            fail(opts, "connect", str(exc))
+            fail_connect(opts, exc)
             raise
         try:
             for name in missing:
@@ -1874,7 +1889,7 @@ def _read_state(opts: Opts, target_name: str | None, *, files: dict[str, str] | 
         fail(opts, "config", str(exc))
         raise
     except ConnectError as exc:
-        fail(opts, "connect", str(exc))
+        fail_connect(opts, exc)
         raise
     except Exception as exc:  # a catalog query the platform refused outright
         fail(opts, "read", f"Reading {target.label} '{target.name}' failed: {exc}")

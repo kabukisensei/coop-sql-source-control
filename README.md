@@ -89,6 +89,13 @@ Global options: `--json` prints one JSON document (`{"ok": true, …}`, or
 uses a specific `sqlsc.yml`, and `-t/--target NAME` picks a target per command.
 No command ever prompts.
 
+When a database cannot be opened, the error's `kind` says why: `sign_in_required`
+(Azure wants a fresh sign-in), `azure_cli_unavailable` (the Azure CLI is not
+installed), `database_access_denied` (signed in, but the account cannot open the
+database) or `connect` (anything else). Such an error also carries the `target`,
+the Entra error `code` (for example `AADSTS70043`) when Azure gave one, and
+`"action": "sign_in"` when signing in is what fixes it.
+
 You are your git `user.email` for checkouts. `--as NAME` (or the `SQLSC_USER`
 environment variable) overrides it, for an agent or a shared machine.
 

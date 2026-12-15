@@ -9,6 +9,22 @@ coop-agent calls standalone tools by shelling out and reading JSON, the way its
   Success is `{"ok": true, "command": …}`; a problem the user must fix is
   `{"ok": false, "error": {"kind": "config" | "connect" | "read" | "locks" | …, "message": …}}`
   with exit code 2. The message is written for a person and says what to do.
+- A database that cannot be opened says why in `error.kind`, so the agent never has
+  to read the message to decide what to do:
+
+  | `kind` | Meaning | What to do |
+  | --- | --- | --- |
+  | `sign_in_required` | Azure wants a fresh interactive sign-in (an expired or revoked sign-in, MFA, no login at all) | Ask the user to sign in, then run the command again |
+  | `azure_cli_unavailable` | The Azure CLI, which holds the sign-in, is not installed | Ask the user to install it; signing in cannot work without it |
+  | `database_access_denied` | The sign-in worked, but the account cannot open the database | Ask for access; do not sign in again |
+  | `connect` | Anything else: the server is unreachable, a firewall, a wrong password, a sign-in a policy blocks | Show the message |
+
+  The error also has `target` (the target's name), `code` when Azure named an Entra
+  error (`"AADSTS70043"`), and `"action": "sign_in"` when signing in fixes it:
+  `{"ok": false, "error": {"kind": "sign_in_required", "message": …, "code": "AADSTS70043", "target": "dev", "action": "sign_in"}}`.
+  A field that is not known is left out. A sign-in that a Conditional Access policy
+  blocks outright (a device that is not compliant, for example) stays `connect` and
+  keeps its `code`, because signing in again does not help.
 - `status` says whether its comparison was complete: `completeness.complete`, with
   typed `completeness.reasons` when it was not (see below). An empty `changes` list
   alone does not mean the repo matches the database.
