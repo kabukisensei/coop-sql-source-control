@@ -12,9 +12,9 @@ A repo linked to a database has an `sqlsc.yml` at its root:
         kind: sql_server
         server: localhost,1433
         database: Shop
-        auth: sql
-        user: sa
-        password_env: SQLSC_PASSWORD
+        auth: sql         # sql | windows | entra | entra-interactive; entra (the Azure CLI's
+        user: sa          # sign-in) is the default for every kind but sql_server, and
+        password_env: SQLSC_PASSWORD   # entra-interactive needs `user:` too
     locks:                # optional: where checkouts are recorded
       target: shared      # default: the target being worked on
       repo: sales-db      # default: the git origin URL
@@ -238,6 +238,14 @@ def build_target(name: str, raw: dict[str, Any], *, source: str = CONFIG_NAME) -
         raise ConfigError(f"Target '{name}' has auth '{auth}'. Use one of: {', '.join(AUTH_MODES)}.")
     if auth == "sql" and not user:
         raise ConfigError(f"Target '{name}' uses SQL authentication but has no `user`.")
+    if auth == "entra-interactive" and not user:
+        # Without a user the ODBC driver is handed an empty UID and answers "Failed to
+        # authenticate the user ''", which says nothing about what to change.
+        raise ConfigError(
+            f"Target '{name}' uses `auth: entra-interactive`, which needs `user:` (the account to sign in as, "
+            f"for example ada@example.com). To sign in with the Azure CLI instead, use `auth: entra`, which is "
+            f"the default for Azure SQL."
+        )
     return Target(
         name=name,
         kind=kind,

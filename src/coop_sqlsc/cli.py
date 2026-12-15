@@ -177,8 +177,14 @@ def main(ctx: click.Context, as_json: bool, config_path: Path | None) -> None:
 @click.option("--kind", type=click.Choice(list(KINDS)), help="Kind of database (skip to use coop's sql_targets).")
 @click.option("--server", help="Server host, e.g. myserver.database.windows.net or localhost,1433.")
 @click.option("--database", help="Database, warehouse or lakehouse name.")
-@click.option("--auth", type=click.Choice(config_mod.AUTH_MODES), help="How to sign in (default depends on kind).")
-@click.option("--user", help="User name for SQL authentication.")
+@click.option(
+    "--auth",
+    type=click.Choice(config_mod.AUTH_MODES),
+    help="How to sign in (default depends on kind: entra, the Azure CLI's sign-in, for Azure SQL and Fabric).",
+)
+@click.option(
+    "--user", help="User name for SQL authentication, or the account for entra-interactive (required for both)."
+)
 @click.option("--trust-server-certificate", is_flag=True, help="Accept a self-signed certificate (local dev only).")
 @click.option(
     "--schema", "schemas", multiple=True, help="Keep only this schema (repeat for more). Default: the whole database."

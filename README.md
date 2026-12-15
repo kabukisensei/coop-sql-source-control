@@ -144,6 +144,12 @@ Entra sign-in uses `azure-identity`: `az login`, a service principal in the
 environment (`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_SECRET`) or a
 managed identity. Set `tenant_id` on a target to pin a tenant.
 
+`auth: entra` (the Azure CLI's sign-in) is the default for Azure SQL, and the
+one to use there. `auth: entra-interactive` makes the ODBC driver open its own
+sign-in window instead, and it needs `user:` (the account to sign in as, for
+example `ada@example.com`): a target without one is refused when `sqlsc.yml` is
+read, and `sqlsc init --auth entra-interactive` without `--user` writes nothing.
+
 When the repo (or a parent folder) has coop's `.coop/project.yml`, its
 `sql_targets` entries are targets too, and its `default_environment` is the
 default. An entry in `sqlsc.yml` with the same name is laid over the coop entry
