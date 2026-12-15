@@ -362,13 +362,13 @@ def find_coop_contract(start: Path) -> Path | None:
     return None
 
 
-def load(start: Path | None = None, *, config_path: Path | None = None) -> Config:
+def load(start: Path | None = None, *, config_path: Path | None = None, config_text: str | None = None) -> Config:
     if config_path is not None and not config_path.is_file():
         raise ConfigError(f"{config_path} does not exist. Run `sqlsc init` to create it.")
     path = config_path or find_config(start)
     if path is None:
         raise ConfigError(f"No {CONFIG_NAME} found here or in any parent folder. Run `sqlsc init` in the repo first.")
-    raw = _read_yaml(path)
+    raw = _read_yaml(path, config_text)
     config = Config(
         path=path,
         folder=_text(raw.get("folder")) or "database",
@@ -445,9 +445,9 @@ def password_for(target: Target) -> str:
     return value
 
 
-def _read_yaml(path: Path) -> dict[str, Any]:
+def _read_yaml(path: Path, text: str | None = None) -> dict[str, Any]:
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig") if text is None else text) or {}
     except yaml.YAMLError as exc:
         raise ConfigError(f"{path} is not valid YAML: {exc}") from exc
     if not isinstance(data, dict):

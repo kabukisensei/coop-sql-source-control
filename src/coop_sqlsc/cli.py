@@ -23,12 +23,13 @@ from pathlib import Path
 from typing import Any
 
 import click
+import yaml
 from rich.console import Console
 from rich.markup import escape
 from rich.syntax import Syntax
 from rich.table import Table as RichTable
 
-from . import __version__, git_ops, locks
+from . import __version__, config_edit, git_ops, locks
 from . import config as config_mod
 from . import connect as connect_mod
 from . import data as data_mod
@@ -575,10 +576,12 @@ def _write_sqlproj(
     return rel, details
 
 
-@main.command()
+@main.group(invoke_without_command=True)
 @click.pass_obj
 def targets(opts: Opts) -> None:
     """List the databases this repo can talk to."""
+    if click.get_current_context().invoked_subcommand:
+        return
     cfg = _load_config(opts)
     rows: list[dict[str, Any]] = []
     for name in cfg.target_names():
@@ -602,6 +605,91 @@ def targets(opts: Opts) -> None:
         else:
             table.add_row(mark, row["name"], KINDS[row["kind"]]["label"], row["server"], row["database"], row["auth"])
     console.print(table)
+
+
+@targets.command("add")
+@click.argument("name")
+@click.option("--kind", required=True)
+@click.option("--server", required=True)
+@click.option("--database", required=True)
+@click.option("--auth")
+@click.option("--user")
+@click.option("--trust-server-certificate", is_flag=True)
+@click.option("--json", "as_json", is_flag=True)
+@click.option("--write", is_flag=True, help="Apply the insertion after checking it.")
+@click.option("--preview-locks", is_flag=True, hidden=True)
+@click.option("--if-unchanged", hidden=True)
+@click.pass_obj
+def targets_add(
+    opts: Opts, name: str, as_json: bool, write: bool, preview_locks: bool, if_unchanged: str | None, **values: Any
+) -> None:
+    """Propose a new target in sqlsc.yml. Never replace a target."""
+    opts.as_json |= as_json
+    _edit_config(opts, name, write, if_unchanged, values, preview_locks)
+
+
+def _edit_config(
+    opts: Opts,
+    name: str,
+    write: bool,
+    if_unchanged: str | None,
+    values: dict[str, Any] | None = None,
+    preview_locks: bool = False,
+) -> None:
+    result: dict[str, Any] = {"written": False}
+    problem = ""
+    try:
+        path = opts.config_path or config_mod.find_config()
+        if path is None or not path.is_file():
+            raise ConfigError("No configuration file found. Choose an existing sqlsc.yml.")
+        if preview_locks and write:
+            raise ConfigError("The combined checkout preview cannot write files.")
+        original = path.read_bytes()
+        revision = config_edit.fingerprint(original)
+        if if_unchanged is not None and if_unchanged != revision:
+            raise ConfigError("The file changed. Review a fresh proposal.")
+        config_edit.validate_text(name)
+        entry = config_edit.new_entry(name, **values) if values is not None else None
+        edit = config_edit.propose(path, original, name, entry)
+        result.update(edit.fields(), revision=revision, config=scrub_secrets(str(path)))
+        problem = edit.problem
+        # set-target needs an existing target. Preview its actual insertion against the
+        # first candidate in memory, without ever relaxing that rule on disk.
+        if preview_locks and not problem:
+            follow = config_edit.propose(path, edit.candidate, name, None)
+            result["checkout"] = {**follow.fields(), "revision": config_edit.fingerprint(edit.candidate)}
+            problem = follow.problem
+        if write and not problem and edit.text:
+            config_edit.replace(path, original, edit)
+            result["written"] = True
+    except ConfigError as exc:
+        problem = (
+            scrub_secrets(str(exc))
+            if not isinstance(exc.__cause__, yaml.YAMLError)
+            else "Invalid YAML in configuration."
+        )
+    except OSError:
+        problem = "Cannot read or replace the configuration file. Check the path and permissions."
+    except (yaml.YAMLError, ValueError, TypeError, AttributeError, RecursionError, OverflowError):
+        # Parser diagnostics may include arbitrary lines from the old file.
+        problem = "Invalid YAML or unsupported settings in the configuration file. Use UTF-8 and a mapping."
+    if problem:
+        result.update(ok=False, error={"kind": "config", "message": problem})
+    if opts.as_json:
+        emit(opts, result)
+    else:
+        if problem:
+            click.echo(problem, err=True)
+        for part in (result, result.get("checkout", {})):
+            if "proposal" in part:
+                if part["proposal"]:
+                    click.echo(f"{result['config']}, line {part['line']}:")
+                    click.echo(part["proposal"].encode("utf-8"), nl=False)
+                else:
+                    click.echo("locks.target is already set to this target.")
+        click.echo("Written." if result["written"] else "Nothing was written.")
+    if problem:
+        sys.exit(2)
 
 
 # --- status / diff / script -------------------------------------------------------
@@ -1637,7 +1725,7 @@ def checkin(
         sys.exit(1)
 
 
-@main.command("locks")
+@main.group("locks", invoke_without_command=True)
 @click.option("--target", "-t", "target_name", help="Database being worked on (default from sqlsc.yml).")
 @click.option("--mine", is_flag=True, help="Only your own checkouts.")
 @click.option("--all-repos", is_flag=True, help="Checkouts for every repo that shares this lock table.")
@@ -1645,6 +1733,8 @@ def checkin(
 @click.pass_obj
 def list_locks(opts: Opts, target_name: str | None, mine: bool, all_repos: bool, as_user: str | None) -> None:
     """List who has which objects checked out."""
+    if click.get_current_context().invoked_subcommand:
+        return
     cfg = _load_config(opts)
     target = _target(opts, cfg, target_name)
     with _lock_session(opts, cfg, target, as_user) as session:
@@ -1671,6 +1761,18 @@ def list_locks(opts: Opts, target_name: str | None, mine: bool, all_repos: bool,
         ]
         table.add_row(*cells, *((escape(lock.repo),) if all_repos else ()))
     console.print(table)
+
+
+@list_locks.command("set-target")
+@click.argument("name")
+@click.option("--json", "as_json", is_flag=True)
+@click.option("--write", is_flag=True, help="Apply the insertion after checking it.")
+@click.option("--if-unchanged", hidden=True)
+@click.pass_obj
+def locks_set_target(opts: Opts, name: str, as_json: bool, write: bool, if_unchanged: str | None) -> None:
+    """Propose using an existing target for checkouts."""
+    opts.as_json |= as_json
+    _edit_config(opts, name, write, if_unchanged)
 
 
 @main.command()

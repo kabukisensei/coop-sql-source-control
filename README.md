@@ -222,6 +222,42 @@ host from the Fabric API, signed in the same way, with the contract's
 for a SQL database, `database:`) in `sqlsc.yml` to skip the lookup. The Fabric system schemas
 `queryinsights` and `_rsc` are never scripted.
 
+## Changing an existing sqlsc.yml
+
+Review a new target from the repo folder. Replace the placeholders first.
+
+```powershell
+sqlsc targets add extra --kind azure_sql --server "<server>.database.windows.net" --database "<database>"
+sqlsc targets add extra --kind azure_sql --server "<server>.database.windows.net" --database "<database>" --write
+```
+
+The first command prints the insertion line and the exact YAML to add. With
+`--json`, read `line`, `proposal` and `written`. Only the second command writes.
+The default sign-in follows the kind, as in `init`. For `targets add`, supply
+`--user` with `--auth sql` or `--auth entra-interactive`. Use `--auth entra`
+for Azure CLI sign-in. Adding a target leaves the default target alone.
+
+To use an existing table-capable target for team checkouts, review and then apply
+the change to `locks.target`. Use an approved shared database everyone can reach.
+
+```powershell
+sqlsc locks set-target extra
+sqlsc locks set-target extra --write
+```
+
+Neither command connects, creates a database or table, or commits. They refuse
+duplicate target names and never replace a different checkout target. Repeating
+the same checkout setting makes no change. There is no force option.
+
+Use a UTF-8 file with a top-level `targets:` block and, if present, a simple
+`locks:` block. An empty `targets:` uses two spaces. For flow mappings such as
+`targets: {}`, anchors, aliases or uncertain indentation, review the refusal
+and merge the proposed lines by hand. Invalid or unreadable files must be
+fixed first. sqlsc preserves the existing bytes, including comments, quotes,
+line endings and any UTF-8 BOM. It parses the result, checks that only the
+requested settings changed, loads it as a configuration and replaces the file
+atomically. Review again if someone edits the file in the meantime.
+
 ## Signing in to Azure
 
 A target with `auth: entra` uses the sign-in the Azure CLI holds. Every command
