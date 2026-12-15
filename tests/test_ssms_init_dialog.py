@@ -258,6 +258,19 @@ def code_of(name: str) -> str:
     return "\n".join(line for line in source.splitlines() if not line.strip().startswith("//"))
 
 
+def test_async_window_handlers_catch_failures_through_the_last_refresh():
+    source = code_of("SourceControlControl.xaml.cs")
+    handlers = re.findall(r"private async void (\w+)\([^\n]*\)\n        \{(.*?)\n        \}", source, re.DOTALL)
+    checked = set()
+    for name, body in handlers:
+        work = list(re.finditer(r"await (?:OpenRepoAsync|RefreshAsync|RunAsync|CheckinAsync)\(", body))
+        if work:
+            checked.add(name)
+            assert "try" in body[: work[0].start()], name
+            assert "catch (Exception" in body[work[-1].end() :], name
+    assert {"OnLoaded", "OnSignIn", "OnDiff", "OnCheckinLocks"} <= checked
+
+
 def test_the_extension_names_no_ssms_assembly_at_compile_time():
     """CI builds the add-in with the Visual Studio SDK alone. Object Explorer is reached by
     reflection, with every SSMS name kept as text in Core."""

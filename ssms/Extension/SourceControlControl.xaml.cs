@@ -81,6 +81,10 @@ namespace CoopSqlSourceControl
                     await OpenRepoAsync(last.ConfigPath);
                 }
             }
+            catch (Exception exc)
+            {
+                ShowUnexpectedError(exc);
+            }
             finally
             {
                 ShowInitButton();
@@ -180,17 +184,24 @@ namespace CoopSqlSourceControl
 
         private async void OnOpenRepo(object sender, RoutedEventArgs e)
         {
-            await Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
-            var dialog = new Microsoft.Win32.OpenFileDialog { Title = "Open a repo's sqlsc.yml", Filter = "sqlsc.yml|sqlsc.yml|YAML|*.yml;*.yaml" };
-            var start = RepoFolder.StartFolder(SolutionFolder(), configPath ?? settings.Recent.FirstOrDefault()?.ConfigPath, File.Exists);
-            if (start != null && Directory.Exists(start))
+            try
             {
-                dialog.InitialDirectory = start;
-            }
+                await Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                var dialog = new Microsoft.Win32.OpenFileDialog { Title = "Open a repo's sqlsc.yml", Filter = "sqlsc.yml|sqlsc.yml|YAML|*.yml;*.yaml" };
+                var start = RepoFolder.StartFolder(SolutionFolder(), configPath ?? settings.Recent.FirstOrDefault()?.ConfigPath, File.Exists);
+                if (start != null && Directory.Exists(start))
+                {
+                    dialog.InitialDirectory = start;
+                }
 
-            if (dialog.ShowDialog() == true)
+                if (dialog.ShowDialog() == true)
+                {
+                    await OpenRepoAsync(dialog.FileName);
+                }
+            }
+            catch (Exception exc)
             {
-                await OpenRepoAsync(dialog.FileName);
+                ShowUnexpectedError(exc);
             }
         }
 
@@ -217,10 +228,17 @@ namespace CoopSqlSourceControl
 
         private async void OnRepoChanged(object sender, SelectionChangedEventArgs e)
         {
-            var path = RepoBox.SelectedItem as string;
-            if (path != null && path != configPath)
+            try
             {
-                await OpenRepoAsync(path);
+                var path = RepoBox.SelectedItem as string;
+                if (path != null && path != configPath)
+                {
+                    await OpenRepoAsync(path);
+                }
+            }
+            catch (Exception exc)
+            {
+                ShowUnexpectedError(exc);
             }
         }
 
@@ -273,7 +291,14 @@ namespace CoopSqlSourceControl
             settings.Remember(configPath, Target.Name);
             SaveSettings();
             ClearRows(); // the last target's rows must not sit under this one's name
-            await RefreshAsync();
+            try
+            {
+                await RefreshAsync();
+            }
+            catch (Exception exc)
+            {
+                ShowUnexpectedError(exc);
+            }
         }
 
         // --- setting up a new repo ---------------------------------------------------------
@@ -345,15 +370,22 @@ namespace CoopSqlSourceControl
 
         private async void OnRefresh(object sender, RoutedEventArgs e)
         {
-            // With no usable target (sqlsc.yml was wrong, or sqlsc could not read it),
-            // read the targets again: the file or the tool may have been fixed since.
-            if (Target == null && configPath != null)
+            try
             {
-                await OpenRepoAsync(configPath);
-                return;
-            }
+                // With no usable target (sqlsc.yml was wrong, or sqlsc could not read it),
+                // read the targets again: the file or the tool may have been fixed since.
+                if (Target == null && configPath != null)
+                {
+                    await OpenRepoAsync(configPath);
+                    return;
+                }
 
-            await RefreshAsync();
+                await RefreshAsync();
+            }
+            catch (Exception exc)
+            {
+                ShowUnexpectedError(exc);
+            }
         }
 
         private async Task RefreshAsync()
@@ -475,20 +507,27 @@ namespace CoopSqlSourceControl
                 return;
             }
 
-            var result = await RunAsync("Comparing…", t => client.DiffAsync(Target.Name, Names(selected), t), operation: Operations.Diff);
-            if (result == null)
+            try
             {
-                return;
-            }
+                var result = await RunAsync("Comparing…", t => client.DiffAsync(Target.Name, Names(selected), t), operation: Operations.Diff);
+                if (result == null)
+                {
+                    return;
+                }
 
-            var text = new StringBuilder();
-            foreach (var change in TargetInfo.Items(result.Json, "changes"))
+                var text = new StringBuilder();
+                foreach (var change in TargetInfo.Items(result.Json, "changes"))
+                {
+                    text.AppendLine(change.Value<string>("diff"));
+                }
+
+                ShowOutput(text.Length == 0 ? "No differences." : text.ToString());
+                Say(text.Length == 0 ? "No differences." : "The differences for " + selected.Count + " object(s) are in Output.");
+            }
+            catch (Exception exc)
             {
-                text.AppendLine(change.Value<string>("diff"));
+                ShowUnexpectedError(exc);
             }
-
-            ShowOutput(text.Length == 0 ? "No differences." : text.ToString());
-            Say(text.Length == 0 ? "No differences." : "The differences for " + selected.Count + " object(s) are in Output.");
         }
 
         private async void OnCommit(object sender, RoutedEventArgs e)
@@ -527,27 +566,34 @@ namespace CoopSqlSourceControl
             }
 
             var push = PushBox.IsChecked == true;
-            var result = await RunAsync(push ? "Committing and pushing…" : "Committing…", t => client.CommitAsync(Target.Name, Names(selected), CommitMessageBox.Text, t, push), operation: Operations.Commit);
-            if (result == null)
+            try
             {
-                return;
-            }
+                var result = await RunAsync(push ? "Committing and pushing…" : "Committing…", t => client.CommitAsync(Target.Name, Names(selected), CommitMessageBox.Text, t, push), operation: Operations.Commit);
+                if (result == null)
+                {
+                    return;
+                }
 
-            var sha = result.Json.Value<string>("commit");
-            var skipped = TargetInfo.Items(result.Json, "skipped").Select(s => s.Value<string>("object") + " (" + s.Value<string>("locked_by") + ")").ToList();
-            var heldBack = TargetInfo.Items(result.Json, "held_back").Select(h => h.Value<string>("object")).ToList();
-            await RefreshAsync();
-            if (sha != null)
+                var sha = result.Json.Value<string>("commit");
+                var skipped = TargetInfo.Items(result.Json, "skipped").Select(s => s.Value<string>("object") + " (" + s.Value<string>("locked_by") + ")").ToList();
+                var heldBack = TargetInfo.Items(result.Json, "held_back").Select(h => h.Value<string>("object")).ToList();
+                await RefreshAsync();
+                if (sha != null)
+                {
+                    CommitMessageBox.Clear();
+                }
+
+                var pushed = result.Json.Value<string>("pushed");
+                var pushError = result.Json.Value<string>("push_error");
+                Say((pushError ?? (sha == null ? "Nothing to commit." : "Committed as " + sha + (pushed != null ? " and pushed " + pushed : string.Empty) + "."))
+                    + PulledNote(result.Json)
+                    + (skipped.Count > 0 ? " Left for whoever has them checked out: " + string.Join(", ", skipped) + "." : string.Empty)
+                    + (heldBack.Count > 0 ? " Left because the repo changed them since your last sync (see Changed in; Get latest applies them): " + string.Join(", ", heldBack) + "." : string.Empty));
+            }
+            catch (Exception exc)
             {
-                CommitMessageBox.Clear();
+                ShowUnexpectedError(exc);
             }
-
-            var pushed = result.Json.Value<string>("pushed");
-            var pushError = result.Json.Value<string>("push_error");
-            Say((pushError ?? (sha == null ? "Nothing to commit." : "Committed as " + sha + (pushed != null ? " and pushed " + pushed : string.Empty) + "."))
-                + PulledNote(result.Json)
-                + (skipped.Count > 0 ? " Left for whoever has them checked out: " + string.Join(", ", skipped) + "." : string.Empty)
-                + (heldBack.Count > 0 ? " Left because the repo changed them since your last sync (see Changed in; Get latest applies them): " + string.Join(", ", heldBack) + "." : string.Empty));
         }
 
         private async void OnTrackRows(object sender, RoutedEventArgs e)
@@ -569,15 +615,22 @@ namespace CoopSqlSourceControl
                 }
             }
 
-            var result = await RunAsync("Reading the rows…", t => client.DataAddAsync(Target.Name, names, t), operation: Operations.TrackRows);
-            if (result == null)
+            try
             {
-                return;
-            }
+                var result = await RunAsync("Reading the rows…", t => client.DataAddAsync(Target.Name, names, t), operation: Operations.TrackRows);
+                if (result == null)
+                {
+                    return;
+                }
 
-            var tracked = TargetInfo.Items(result.Json, "tracked").Select(x => x.Value<string>("object")).ToList();
-            await RefreshAsync();
-            Say("Now tracking the rows of " + string.Join(", ", tracked) + ". Commit adds the data file" + (tracked.Count == 1 ? string.Empty : "s") + " to the repo.");
+                var tracked = TargetInfo.Items(result.Json, "tracked").Select(x => x.Value<string>("object")).ToList();
+                await RefreshAsync();
+                Say("Now tracking the rows of " + string.Join(", ", tracked) + ". Commit adds the data file" + (tracked.Count == 1 ? string.Empty : "s") + " to the repo.");
+            }
+            catch (Exception exc)
+            {
+                ShowUnexpectedError(exc);
+            }
         }
 
         private static IList<string> SplitNames(string typed)
@@ -595,50 +648,57 @@ namespace CoopSqlSourceControl
 
             var target = Target;
             var names = Names(SelectedChanges);
-            var plan = await RunAsync("Working out what get latest would change…", t => client.GetLatestAsync(target.Name, names, true, t), operation: Operations.GetLatest);
-            if (plan == null)
+            try
             {
-                return;
-            }
+                var plan = await RunAsync("Working out what get latest would change…", t => client.GetLatestAsync(target.Name, names, true, t), operation: Operations.GetLatest);
+                if (plan == null)
+                {
+                    return;
+                }
 
-            var steps = TargetInfo.Items(plan.Json, "steps").Count(s => s.Value<string>("action") != "skip" && s.Value<string>("action") != "manual");
-            ShowOutput(plan.Json.Value<string>("script") ?? string.Empty);
-            if (steps == 0)
+                var steps = TargetInfo.Items(plan.Json, "steps").Count(s => s.Value<string>("action") != "skip" && s.Value<string>("action") != "manual");
+                ShowOutput(plan.Json.Value<string>("script") ?? string.Empty);
+                if (steps == 0)
+                {
+                    Say("Nothing to do; " + target.Name + " already matches the repo.");
+                    return;
+                }
+
+                if (target.IsProtected)
+                {
+                    // sqlsc refuses to change a protected target; asking first would only lead to that.
+                    Say(target.Name + " is protected, so get latest only shows the script (in Output). Release to it with `sqlsc deploy`.");
+                    return;
+                }
+
+                var scripts = MigrationInfo.RanFrom(plan.Json);
+                Say("Review the script in Output, then answer the question.");
+                if (!Confirm("Run this script against " + target.Name + " (" + target.Database + ")? It makes " + steps + " change(s)"
+                    + (scripts.Count > 0 ? ", including " + scripts.Count + " migration script(s): " + string.Join(", ", scripts) : string.Empty) + "."))
+                {
+                    Say("Get latest was not run; the script is in Output.");
+                    return;
+                }
+
+                var result = await RunAsync("Updating " + target.Name + "…", t => client.GetLatestAsync(target.Name, names, false, t), acceptFailure: true, operation: Operations.GetLatest);
+                if (result == null)
+                {
+                    // Cancelled, or sqlsc stopped without an answer to read: what ran is unknown.
+                    // RunAsync said why (details in Output); keep that, and say so.
+                    Say(GetLatestReport.Unknown(target.Name, StatusText.Text));
+                    return;
+                }
+
+                // Worked out before Refresh, and said after it, so the grid's summary does not
+                // replace what this update did and did not leave applied.
+                var report = GetLatestReport.Describe(target.Name, result.Json);
+                await RefreshAsync();
+                Say(report);
+            }
+            catch (Exception exc)
             {
-                Say("Nothing to do; " + target.Name + " already matches the repo.");
-                return;
+                ShowUnexpectedError(exc);
             }
-
-            if (target.IsProtected)
-            {
-                // sqlsc refuses to change a protected target; asking first would only lead to that.
-                Say(target.Name + " is protected, so get latest only shows the script (in Output). Release to it with `sqlsc deploy`.");
-                return;
-            }
-
-            var scripts = MigrationInfo.RanFrom(plan.Json);
-            Say("Review the script in Output, then answer the question.");
-            if (!Confirm("Run this script against " + target.Name + " (" + target.Database + ")? It makes " + steps + " change(s)"
-                + (scripts.Count > 0 ? ", including " + scripts.Count + " migration script(s): " + string.Join(", ", scripts) : string.Empty) + "."))
-            {
-                Say("Get latest was not run; the script is in Output.");
-                return;
-            }
-
-            var result = await RunAsync("Updating " + target.Name + "…", t => client.GetLatestAsync(target.Name, names, false, t), acceptFailure: true, operation: Operations.GetLatest);
-            if (result == null)
-            {
-                // Cancelled, or sqlsc stopped without an answer to read: what ran is unknown.
-                // RunAsync said why (details in Output); keep that, and say so.
-                Say(GetLatestReport.Unknown(target.Name, StatusText.Text));
-                return;
-            }
-
-            // Worked out before Refresh, and said after it, so the grid's summary does not
-            // replace what this update did and did not leave applied.
-            var report = GetLatestReport.Describe(target.Name, result.Json);
-            await RefreshAsync();
-            Say(report);
         }
 
         private async void OnCheckout(object sender, RoutedEventArgs e)
@@ -672,18 +732,25 @@ namespace CoopSqlSourceControl
                 }
             }
 
-            var result = await RunAsync("Checking out…", t => client.CheckoutAsync(Target.Name, names, note, t), acceptFailure: true, operation: Operations.CheckOut);
-            if (result == null)
+            try
             {
-                return;
-            }
+                var result = await RunAsync("Checking out…", t => client.CheckoutAsync(Target.Name, names, note, t), acceptFailure: true, operation: Operations.CheckOut);
+                if (result == null)
+                {
+                    return;
+                }
 
-            var taken = LockInfo.ListFrom(result.Json, "conflicts");
-            var granted = TargetInfo.Items(result.Json, "checked_out").Count();
-            await RefreshAsync();
-            Say(taken.Count == 0
-                ? "Checked out " + granted + " object(s); they are on the Checkouts tab."
-                : "Checked out by someone else: " + string.Join(", ", taken.Select(l => l.Object + " (" + l.LockedBy + ")")) + ".");
+                var taken = LockInfo.ListFrom(result.Json, "conflicts");
+                var granted = TargetInfo.Items(result.Json, "checked_out").Count();
+                await RefreshAsync();
+                Say(taken.Count == 0
+                    ? "Checked out " + granted + " object(s); they are on the Checkouts tab."
+                    : "Checked out by someone else: " + string.Join(", ", taken.Select(l => l.Object + " (" + l.LockedBy + ")")) + ".");
+            }
+            catch (Exception exc)
+            {
+                ShowUnexpectedError(exc);
+            }
         }
 
         /// <summary>A one-line question in a small modal window; null when cancelled.</summary>
@@ -733,7 +800,14 @@ namespace CoopSqlSourceControl
 
         private async void OnCheckinChanges(object sender, RoutedEventArgs e)
         {
-            await CheckinAsync(Names(SelectedChanges), commit: true);
+            try
+            {
+                await CheckinAsync(Names(SelectedChanges), commit: true);
+            }
+            catch (Exception exc)
+            {
+                ShowUnexpectedError(exc);
+            }
         }
 
         // --- checkouts tab ---------------------------------------------------------------
@@ -742,12 +816,26 @@ namespace CoopSqlSourceControl
 
         private async void OnCheckinLocks(object sender, RoutedEventArgs e)
         {
-            await CheckinAsync(SelectedLocks, commit: true);
+            try
+            {
+                await CheckinAsync(SelectedLocks, commit: true);
+            }
+            catch (Exception exc)
+            {
+                ShowUnexpectedError(exc);
+            }
         }
 
         private async void OnUndoCheckout(object sender, RoutedEventArgs e)
         {
-            await CheckinAsync(SelectedLocks, commit: false);
+            try
+            {
+                await CheckinAsync(SelectedLocks, commit: false);
+            }
+            catch (Exception exc)
+            {
+                ShowUnexpectedError(exc);
+            }
         }
 
         private async void OnForceRelease(object sender, RoutedEventArgs e)
@@ -764,11 +852,18 @@ namespace CoopSqlSourceControl
                 return;
             }
 
-            var result = await RunAsync("Releasing…", t => client.UnlockAsync(Target.Name, names, true, t), operation: Operations.Release);
-            if (result != null)
+            try
             {
-                await RefreshAsync();
-                Say("Released " + TargetInfo.Items(result.Json, "released").Count() + " checkout(s).");
+                var result = await RunAsync("Releasing…", t => client.UnlockAsync(Target.Name, names, true, t), operation: Operations.Release);
+                if (result != null)
+                {
+                    await RefreshAsync();
+                    Say("Released " + TargetInfo.Items(result.Json, "released").Count() + " checkout(s).");
+                }
+            }
+            catch (Exception exc)
+            {
+                ShowUnexpectedError(exc);
             }
         }
 
@@ -967,32 +1062,39 @@ namespace CoopSqlSourceControl
                 SetEnabled(true);
             }
 
-            var next = SignInPolicy.After(target, operation, result, alreadyRetried: false);
-            if (next.RetryRefresh)
+            try
             {
-                // Once: RefreshAsync shows its own answer, and offers the button again
-                // (for another click, never by itself) if sqlsc still asks for a sign-in.
-                HideSignIn();
-                await RefreshAsync();
-                return;
-            }
+                var next = SignInPolicy.After(target, operation, result, alreadyRetried: false);
+                if (next.RetryRefresh)
+                {
+                    // Once: RefreshAsync shows its own answer, and offers the button again
+                    // (for another click, never by itself) if sqlsc still asks for a sign-in.
+                    HideSignIn();
+                    await RefreshAsync();
+                    return;
+                }
 
-            if (next.OfferSignIn)
-            {
-                signInTarget = target;
-                signInOperation = operation;
-                SignInButton.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                HideSignIn();
-                ClearCheckoutSignInOffer();
-            }
+                if (next.OfferSignIn)
+                {
+                    signInTarget = target;
+                    signInOperation = operation;
+                    SignInButton.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    HideSignIn();
+                    ClearCheckoutSignInOffer();
+                }
 
-            Say(next.Message);
-            if (!SignInPolicy.Succeeded(result) && !string.IsNullOrEmpty(result.ErrorMessage))
+                Say(next.Message);
+                if (!SignInPolicy.Succeeded(result) && !string.IsNullOrEmpty(result.ErrorMessage))
+                {
+                    ShowOutput(result.ErrorMessage, switchTab: false);
+                }
+            }
+            catch (Exception exc)
             {
-                ShowOutput(result.ErrorMessage, switchTab: false);
+                ShowUnexpectedError(exc);
             }
         }
 
@@ -1050,6 +1152,12 @@ namespace CoopSqlSourceControl
             ChangesGrid.ItemsSource = null;
             LocksGrid.ItemsSource = null;
             HideCheckouts(); // what was said about the checkouts belonged to those rows
+        }
+
+        private void ShowUnexpectedError(Exception exc)
+        {
+            Say("The add-in hit an unexpected error; details are in Output.");
+            ShowOutput(exc.ToString(), switchTab: false);
         }
 
         private void ShowOutput(string text, bool switchTab = true)
