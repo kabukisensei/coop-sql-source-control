@@ -227,9 +227,14 @@ def init(
         if trust_server_certificate:
             entry["trust_server_certificate"] = True
         try:
-            config_mod.build_target(target_name, entry)
+            built = config_mod.build_target(target_name, entry)
         except ConfigError as exc:
             fail(opts, "config", str(exc))
+            raise
+        # A target that signs in with Entra by default has that written down, so a reader
+        # of sqlsc.yml sees `auth: entra` rather than having to know the default.
+        if not auth and built.auth == "entra":
+            entry["auth"] = built.auth
     else:
         coop = config_mod.find_coop_contract(path.parent)
         if coop is None:
