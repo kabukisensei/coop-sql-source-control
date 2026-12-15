@@ -2,7 +2,9 @@
 
 Every command prints a readable summary for people, and the same facts as one
 JSON document with `--json` for coop-agent, CI and the SSMS add-in. No command
-ever prompts, so all of them run unattended.
+ever prompts, so all of them run unattended. The one exception is `sign-in`,
+which exists to put the Azure sign-in prompt in front of a person: it is only
+ever run because someone asked for it.
 
 Exit codes: 0 done, 1 differences found (only with --exit-code), 2 a problem the
 user has to fix (config, sign-in, connection), 3 the comparison was incomplete,
@@ -28,6 +30,7 @@ from rich.table import Table as RichTable
 
 from . import __version__, git_ops, locks
 from . import config as config_mod
+from . import connect as connect_mod
 from . import data as data_mod
 from . import dependencies as deps_mod
 from . import layout as layout_mod
@@ -157,6 +160,7 @@ def main(ctx: click.Context, as_json: bool, config_path: Path | None) -> None:
       sqlsc checkout X     tell the team you are editing X
       sqlsc checkin        commit what you checked out and release it
       sqlsc sqlproj        a SQL project so `dotnet build` compiles the repo
+      sqlsc sign-in        sign in to Azure when a command says it is needed
     """
     _printable_output()
     ctx.obj = Opts(as_json=as_json, config_path=config_path)
@@ -267,6 +271,67 @@ def init(
         if project:
             console.print(f"[green]✓[/] Wrote {escape(project)} (build it with `dotnet build`)")
         console.print(f"  Object scripts will live in [bold]{escape(folder)}/[/]. Next: [bold]sqlsc status[/]")
+
+
+@main.command("sign-in")
+@click.option("--target", "-t", "target_name", help="Target to sign in for (default from sqlsc.yml).")
+@click.option(
+    "--timeout",
+    type=click.IntRange(min=1),
+    default=connect_mod.DEFAULT_SIGN_IN_TIMEOUT,
+    show_default=True,
+    help="Seconds to wait for the sign-in prompt to be completed.",
+)
+@click.option("--json", "json_here", is_flag=True, help="Print one JSON document (same as --json before the command).")
+@click.pass_obj
+def sign_in(opts: Opts, target_name: str | None, timeout: int, json_here: bool) -> None:
+    """Sign in to Azure for a target, and check that the sign-in really works.
+
+    Runs `az login` for the target's tenant and for Azure SQL, which opens the sign-in
+    prompt (a browser, or the Windows account picker), then takes a token the way
+    every other command does. It succeeds only when that token was acquired: a cached
+    account, or `az login` ending without an error, is not enough.
+
+    It opens no database and writes nothing: not sqlsc.yml, not the repo. The token
+    stays inside sqlsc and is never printed. It never signs anyone out.
+    """
+    opts.as_json = opts.as_json or json_here
+    cfg = _load_config(opts)
+    try:
+        target = cfg.target(target_name, lookup=False)
+    except ConfigError as exc:
+        fail(opts, "config", str(exc))
+        raise
+    waiting = (
+        nullcontext()
+        if opts.as_json
+        else err_console.status(f"Waiting for the Azure sign-in for '{target.name}' to be completed…")
+    )
+    try:
+        with waiting:
+            expires_on = connect_mod.sign_in(target, timeout=timeout, work_folders=[str(cfg.root)])
+    except ConfigError as exc:
+        fail(opts, "config", str(exc))
+        raise
+    except ConnectError as exc:
+        fail_connect(opts, exc)
+        raise
+    expires = datetime.fromtimestamp(expires_on, timezone.utc)
+    emit(
+        opts,
+        {
+            "target": target.name,
+            "tenant_id": target.tenant_id or None,
+            "verified": True,
+            "expires_on": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+    )
+    if not opts.as_json:
+        tenant = f" (tenant {escape(target.tenant_id)})" if target.tenant_id else ""
+        console.print(
+            f"[green]✓[/] Signed in to Azure for '{escape(target.name)}'{tenant}; a token for Azure SQL was "
+            f"acquired, good until {expires:%Y-%m-%d %H:%M} UTC."
+        )
 
 
 @main.command()

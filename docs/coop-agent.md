@@ -25,6 +25,18 @@ coop-agent calls standalone tools by shelling out and reading JSON, the way its
   A field that is not known is left out. A sign-in that a Conditional Access policy
   blocks outright (a device that is not compliant, for example) stays `connect` and
   keeps its `code`, because signing in again does not help.
+- `sqlsc sign-in --target NAME --json` is the one command that opens a prompt (the
+  Azure sign-in, in a browser or the Windows account picker), so the agent runs it
+  only when the user asks to sign in, never on its own and never in CI. It answers
+  `{"ok": true, "target": …, "tenant_id": … or null, "verified": true, "expires_on": "2026-12-15T18:00:00Z"}`
+  only after a token for Azure SQL was really acquired; the token itself is never in
+  any output. Its failures are `sign_in_required` (the sign-in did not produce a
+  token), `sign_in_cancelled` (the prompt was closed or interrupted, or
+  `"code": "timeout"` after `--timeout` seconds, default 300),
+  `azure_cli_unavailable` and `config` (the target does not sign in to Azure). It
+  opens no database, writes no file and never signs anyone out. After it succeeds,
+  re-running a read such as `status` is safe; a command that writes (`commit`,
+  `get-latest`, `deploy`, `checkin`) is run again only when the user asks for it.
 - `status` says whether its comparison was complete: `completeness.complete`, with
   typed `completeness.reasons` when it was not (see below). An empty `changes` list
   alone does not mean the repo matches the database.

@@ -83,6 +83,7 @@ options uses the contract's `sql_targets` (dev, test, prod) as they are.
 | `sqlsc deploy` | Releases a commit (`--ref`, default `HEAD`) to a database; `--output FILE` writes the script for review, `--confirm NAME` is needed for a protected target |
 | `sqlsc history` | Lists the releases `deploy` has made to a database |
 | `sqlsc migrations` | Lists the hand-written migration scripts and which a database has run (see *Migration scripts*); `migrations add NAME` starts a new one |
+| `sqlsc sign-in` | Signs in to Azure for a target (`az login` for its tenant and for Azure SQL) and checks that a token can really be acquired; for when a command answers `sign_in_required`. Opens no database and writes nothing; `--timeout SECONDS` (default 300) is how long it waits for the prompt |
 
 Global options: `--json` prints one JSON document (`{"ok": true, …}`, or
 `{"ok": false, "error": {"kind", "message"}}` with exit code 2), `--config PATH`
@@ -94,7 +95,10 @@ When a database cannot be opened, the error's `kind` says why: `sign_in_required
 installed), `database_access_denied` (signed in, but the account cannot open the
 database) or `connect` (anything else). Such an error also carries the `target`,
 the Entra error `code` (for example `AADSTS70043`) when Azure gave one, and
-`"action": "sign_in"` when signing in is what fixes it.
+`"action": "sign_in"` when signing in is what fixes it. `sqlsc sign-in` is the
+command that does: it is the only one that ever opens a sign-in prompt, and it
+reports `sign_in_cancelled` when the prompt was closed, interrupted or not
+finished in time (`"code": "timeout"`).
 
 You are your git `user.email` for checkouts. `--as NAME` (or the `SQLSC_USER`
 environment variable) overrides it, for an agent or a shared machine.

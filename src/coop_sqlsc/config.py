@@ -184,7 +184,10 @@ class Config:
         names += [n for n in self.coop_targets if n not in self.targets]
         return names
 
-    def target(self, name: str | None = None) -> Target:
+    def target(self, name: str | None = None, *, lookup: bool = True) -> Target:
+        """The named target (or the default one). `lookup=False` is for `sqlsc sign-in`, which
+        must work while the sign-in is broken: a Fabric entry with no `server` is then not
+        looked up through the Fabric API (that needs a token) and gets a placeholder host."""
         chosen = name or self.default_target
         if not chosen:
             raise ConfigError(f"No target named. Pass --target, or set `target:` in {self.path.name}.")
@@ -196,7 +199,10 @@ class Config:
         merged = {**base, **own}
         if base and self.coop_tenant_id and not _text(merged.get("tenant_id")):
             merged["tenant_id"] = self.coop_tenant_id
-        _fill_fabric_server(chosen, merged)
+        if lookup:
+            _fill_fabric_server(chosen, merged)
+        elif _awaits_fabric_lookup(merged):
+            merged["server"] = SERVER_NOT_LOOKED_UP
         source = (
             CONFIG_NAME
             if own and not base
@@ -245,6 +251,19 @@ def build_target(name: str, raw: dict[str, Any], *, source: str = CONFIG_NAME) -
         # Production is read-only for get-latest unless the entry says otherwise.
         protected=bool(raw.get("protected", name.lower() in PROTECTED_NAMES)),
         source=source,
+    )
+
+
+SERVER_NOT_LOOKED_UP = "(not looked up)"
+
+
+def _awaits_fabric_lookup(raw: dict[str, Any]) -> bool:
+    """True for an entry _fill_fabric_server would ask the Fabric API about."""
+    server = _text(raw.get("server"))
+    return (
+        _text(raw.get("kind")) in ("fabric_warehouse", "fabric_lakehouse", "fabric_sql_database")
+        and (not server or server.upper().startswith("TODO"))
+        and bool(_text(raw.get("workspace_id")) and _text(raw.get("item_id")))
     )
 
 

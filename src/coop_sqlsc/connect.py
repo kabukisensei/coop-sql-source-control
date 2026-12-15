@@ -15,6 +15,10 @@ caller (the SSMS add-in, an agent) can act on it instead of reading text:
     database_access_denied  signed in, but the account cannot open the database
     connect                 everything else (the kind it has always been)
 
+The one place a person is asked to sign in is `sqlsc sign-in` (sign_in below): it
+runs `az login` for the target's tenant and the Azure SQL audience, then takes a
+token the way every other command does, and only that token counts as success.
+
 The token itself never leaves this module except to the driver: it is not
 printed, logged, returned to a caller or written to a file, and every message
 is passed through scrub_secrets on its way out.
@@ -22,22 +26,32 @@ is passed through scrub_secrets on its way out.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import signal
 import struct
+import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 from .config import ConfigError, Target, password_for
 
 SQL_COPT_SS_ACCESS_TOKEN = 1256
 TOKEN_SCOPE = "https://database.windows.net/.default"
+# What `az login --scope` is given: the resource id `https://database.windows.net/` plus
+# `/.default`, hence the two slashes (the shape of Microsoft's own example,
+# `az login --scope https://management.core.windows.net//.default`). It is the spelling
+# that worked in the session this was written from; the single-slash form is untested
+# for the prompt. Either way sign_in only succeeds once a token is really acquired.
+SIGN_IN_SCOPE = "https://database.windows.net//.default"
 _DRIVER_RE = re.compile(r"^ODBC Driver (\d+) for SQL Server$")
 
 
 SIGN_IN_REQUIRED = "sign_in_required"
+SIGN_IN_CANCELLED = "sign_in_cancelled"  # only from `sqlsc sign-in`: closed, interrupted or timed out
 AZURE_CLI_UNAVAILABLE = "azure_cli_unavailable"
 DATABASE_ACCESS_DENIED = "database_access_denied"
 
@@ -248,21 +262,24 @@ def token_error(target: Target, exc: Exception) -> ConnectError:
     start = f"Could not get an Entra ID token for '{target.name}'"
     details = f"Details: {token_reason(exc)}"
     again = "Run `az login` (add --tenant <id> for another tenant) and try again."
+    sign_in_command = f"`sqlsc sign-in --target {target.name}`"
     if kind == SIGN_IN_REQUIRED:
         why = f" ({code}: {meaning})" if meaning else (f" ({code})" if code else "")
-        message = f"{start}: Azure needs you to sign in again{why}. {again} {details}"
+        message = f"{start}: Azure needs you to sign in again{why}. Run {sign_in_command} and try again. {details}"
         return ConnectError(message, kind=kind, code=code, action="sign_in", target=target.name)
     if kind == AZURE_CLI_UNAVAILABLE:
-        message = (
-            f"{start}: the Azure CLI (`az`), which holds the sign-in, was not found on this machine. Install it "
-            f"(on Windows: winget install --id Microsoft.AzureCLI -e), open a new terminal, run `az login` and "
-            f"try again. {details}"
-        )
+        message = f"{start}: {INSTALL_AZURE_CLI} Then run {sign_in_command} and try again. {details}"
         return ConnectError(message, kind=kind, target=target.name)
     if meaning and not sign_in:
         message = f"{start}: {meaning} ({code}). Signing in again will not fix this. {details}"
         return ConnectError(message, code=code, target=target.name)
     return ConnectError(f"{start}. {again} {details}", code=code, target=target.name)
+
+
+INSTALL_AZURE_CLI = (
+    "the Azure CLI (`az`), which holds the sign-in, was not found on this machine. Install it "
+    "(on Windows: winget install --id Microsoft.AzureCLI -e) and open a new terminal."
+)
 
 
 def classify_token_failure(text: str) -> tuple[str, str]:
@@ -435,6 +452,259 @@ def _cap(one_line: str, limit: int) -> str:
     ids = " ".join(m.group(0) for m in _SUPPORT_ID_RE.finditer(one_line) if m.end() > limit - 3)
     tail = f" {ids}" if ids else ""
     return one_line[: max(0, limit - 3 - len(tail))].rstrip() + "..." + tail
+
+
+# --- sqlsc sign-in ---------------------------------------------------------------------------
+
+ENTRA_AUTH = ("entra", "entra-interactive")
+DEFAULT_SIGN_IN_TIMEOUT = 300
+_TENANT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
+_AZ_NAMES_WINDOWS = ("az.cmd", "az.exe", "az.bat", "az")
+_AZ_NAMES = ("az",)
+# How az (MSAL, or the Windows account broker) words a prompt the user closed or declined.
+_CANCELLED_RE = re.compile(
+    r"user\s*cancel+ed|cancel+ed by (?:the )?user|Status_UserCanceled|user_cancel|authentication_cancel+ed"
+    r"|operation was cancel+ed|access_denied.*cancel|error_subcode.*cancel",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def sign_in(target: Target, *, timeout: int = DEFAULT_SIGN_IN_TIMEOUT, work_folders: Iterable[str] = ()) -> float:
+    """Signs in to Azure for this target and proves it worked; returns when the token expires
+    (seconds since the epoch). Raises ConnectError (sign_in_required, sign_in_cancelled,
+    azure_cli_unavailable, or connect for a sign-in a policy blocks) or ConfigError.
+
+    `az login` runs for the target's tenant and the Azure SQL audience. Its exit code proves
+    nothing (a cached account is enough for it to exit 0), so the token cache of this run
+    is emptied and a token is taken exactly the way open_connection takes one. Only that
+    counts. Nothing is written by sqlsc, no database is opened, and the token goes nowhere:
+    not returned, not printed, not logged. `az logout` and `az account clear` are never run."""
+    if target.auth not in ENTRA_AUTH:
+        raise ConfigError(
+            f"Target '{target.name}' uses `auth: {target.auth}`, which does not sign in to Azure, so "
+            f"`sqlsc sign-in` has nothing to do for it. It is for targets with `auth: entra`."
+        )
+    if target.tenant_id and not _TENANT_RE.fullmatch(target.tenant_id):
+        raise ConfigError(
+            f"Target '{target.name}' has tenant_id '{target.tenant_id}', which is not a tenant id or domain name."
+        )
+    az = find_az(skip=work_folders)
+    if az is None:
+        inside = find_az(skip=work_folders, only_skipped=True)
+        found = (
+            f" (There is one at {inside}, inside the working folder, and sqlsc never runs a program from "
+            "there. Run sqlsc from the repo's own folder if that is the installed Azure CLI.)"
+            if inside
+            else ""
+        )
+        raise ConnectError(
+            f"Could not sign in for '{target.name}': {INSTALL_AZURE_CLI}{found}",
+            kind=AZURE_CLI_UNAVAILABLE,
+            target=target.name,
+        )
+    try:
+        exit_code, stderr = run_az(az_login_args(az, target.tenant_id), timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise ConnectError(
+            f"Sign-in for '{target.name}' was not completed within {timeout} seconds, so it was stopped. "
+            "Nothing was changed. Run it again when you can finish the prompt (--timeout allows longer).",
+            kind=SIGN_IN_CANCELLED,
+            code="timeout",
+            target=target.name,
+        ) from exc
+    except KeyboardInterrupt as exc:
+        raise ConnectError(
+            f"Sign-in for '{target.name}' was cancelled. Nothing was changed.",
+            kind=SIGN_IN_CANCELLED,
+            target=target.name,
+        ) from exc
+    except OSError as exc:
+        raise ConnectError(
+            f"Could not sign in for '{target.name}': the Azure CLI at {az} could not be started ({exc}).",
+            kind=AZURE_CLI_UNAVAILABLE,
+            target=target.name,
+        ) from exc
+    if exit_code != 0:
+        raise az_login_error(target, stderr)
+    _tokens.clear()  # a token cached earlier in this run would prove nothing about this sign-in
+    try:
+        entra_token(target)
+    except ConnectError as exc:
+        blocked = exc.code in ENTRA_CODES and not ENTRA_CODES[exc.code][0]
+        raise ConnectError(
+            f"`az login` finished, but a token for Azure SQL still could not be acquired for '{target.name}', "
+            f"so the sign-in is not complete. {exc}",
+            kind="connect" if blocked else SIGN_IN_REQUIRED,
+            code=exc.code,
+            action="" if blocked else "sign_in",
+            target=target.name,
+        ) from exc
+    return float(_tokens[target.tenant_id].expires_on)
+
+
+def az_login_args(az: str, tenant_id: str) -> list[str]:
+    args = [az, "login", "--scope", SIGN_IN_SCOPE, "--allow-no-subscriptions"]
+    if tenant_id:
+        args += ["--tenant", tenant_id]
+    return args
+
+
+def az_login_error(target: Target, stderr: str) -> ConnectError:
+    """The ConnectError for an `az login` that exited non-zero, from the `ERROR:` lines of
+    its stderr alone: the rest (and all of stdout) can name the account."""
+    errors = "\n".join(line.strip() for line in stderr.splitlines() if line.strip().startswith("ERROR:"))
+    said = sanitize(_az_lines(errors), REASON_LIMIT)
+    details = f" Azure CLI: {said}" if said else ""
+    if _CANCELLED_RE.search(errors):
+        return ConnectError(
+            f"Sign-in for '{target.name}' was cancelled. Nothing was changed.{details}",
+            kind=SIGN_IN_CANCELLED,
+            target=target.name,
+        )
+    code = entra_code(errors)
+    sign_in_fixes, meaning = ENTRA_CODES.get(code, (True, ""))
+    if not sign_in_fixes:
+        return ConnectError(
+            f"Could not sign in for '{target.name}': {meaning} ({code}). Signing in again will not fix this.{details}",
+            code=code,
+            target=target.name,
+        )
+    why = f" ({code}: {meaning})" if meaning else ""
+    return ConnectError(
+        f"Sign-in for '{target.name}' did not succeed{why}; `az login` reported a failure.{details}",
+        kind=SIGN_IN_REQUIRED,
+        code=code,
+        action="sign_in",
+        target=target.name,
+    )
+
+
+def find_az(
+    path: str | None = None,
+    *,
+    skip: Iterable[str] = (),
+    windows: bool | None = None,
+    only_skipped: bool = False,
+) -> str | None:
+    """Where the Azure CLI is, or None: the first of az.cmd, az.exe, az.bat, az (just `az`
+    off Windows) that is a file in a PATH folder, taking the folders in order.
+
+    A work repo's copy must never run in place of the real program, and on Windows
+    shutil.which looks in the current folder before PATH, so this walks PATH itself and
+    leaves out an entry that is empty, relative, or inside the current folder or any
+    folder in `skip` (the repo). `only_skipped` turns that around, to explain a miss."""
+    windows = os.name == "nt" if windows is None else windows
+    names = _AZ_NAMES_WINDOWS if windows else _AZ_NAMES
+    work = [_real(folder) for folder in (os.getcwd(), *skip)]
+    for entry in (os.environ.get("PATH", "") if path is None else path).split(os.pathsep):
+        entry = entry.strip().strip('"')
+        if not entry or not os.path.isabs(entry):
+            continue
+        if any(_inside(_real(entry), folder) for folder in work) != only_skipped:
+            continue
+        for name in names:
+            candidate = os.path.join(entry, name)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def _real(folder: str) -> str:
+    return os.path.normcase(os.path.realpath(folder))
+
+
+def _inside(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def run_az(args: list[str], timeout: int) -> tuple[int, str]:
+    """Runs az to the end and returns (exit code, stderr). stdout is read and dropped: it
+    lists the signed-in account. az gets no stdin, and a session (a process group on
+    Windows) of its own, so that a timeout, Ctrl-C or SIGTERM here ends az and whatever it
+    started before the exception goes on (TimeoutExpired, KeyboardInterrupt)."""
+    options: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "cwd": _safe_folder(),
+        "env": {**os.environ, "AZURE_CORE_NO_COLOR": "true"},
+    }
+    if os.name == "nt":
+        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        options["start_new_session"] = True
+    with _stop_on_terminate():
+        process = subprocess.Popen(args, **options)
+        try:
+            _, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            kill_tree(process)
+            raise
+    return process.returncode, (stderr or b"").decode("utf-8", errors="replace")
+
+
+def kill_tree(process: Any, *, windows: bool | None = None) -> None:
+    """Ends az and everything it started: on Windows az.cmd is cmd.exe running python.exe,
+    and killing only the first would leave a sign-in prompt behind with nobody to answer to."""
+    windows = os.name == "nt" if windows is None else windows
+    if process.poll() is not None:
+        return
+    try:
+        if windows:
+            subprocess.run(
+                [_taskkill(), "/T", "/F", "/PID", str(process.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+        else:
+            # start_new_session made az the leader of its own group, so its pid names the group.
+            os.killpg(process.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        process.kill()
+        process.communicate(timeout=10)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+
+
+def _taskkill() -> str:
+    return os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "taskkill.exe")
+
+
+def _safe_folder() -> str | None:
+    """Where az runs: never the work repo, where a batch file would find a planted program first."""
+    for folder in (os.environ.get("SystemRoot", "") if os.name == "nt" else "/", os.path.expanduser("~")):
+        if folder and os.path.isdir(folder):
+            return folder
+    return None
+
+
+@contextlib.contextmanager
+def _stop_on_terminate() -> Iterator[None]:
+    """SIGTERM (and Ctrl-Break on Windows) is a KeyboardInterrupt while az runs, so that
+    being stopped from outside cleans up the same way Ctrl-C does."""
+
+    def stop(signum: int, frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    previous: dict[int, Any] = {}
+    for name in ("SIGTERM", "SIGBREAK"):
+        number = getattr(signal, name, None)
+        if number is None:
+            continue
+        try:
+            previous[number] = signal.signal(number, stop)
+        except (ValueError, OSError):  # not the main thread: the default handling stays
+            pass
+    try:
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 def pack_token(token: str) -> bytes:
