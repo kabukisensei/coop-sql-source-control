@@ -67,6 +67,22 @@ a folder name cannot have are dropped, and a database with no usable name gets
 scripts keeps them where they are: `init` stays with a `database` folder that
 holds scripts, and an `sqlsc.yml` with no `folder:` line still means `database`.
 
+sqlsc never renames the folder of an existing repo. To do it by hand, move the
+folder with git and name it in `sqlsc.yml`, in one commit:
+
+```powershell
+git mv database Sales
+# in sqlsc.yml, set:   folder: Sales
+git add sqlsc.yml
+git commit -m "Rename the scripts folder to Sales"
+sqlsc status          # should show what it showed before the rename
+```
+
+Everyone else pulls that commit before their next `sqlsc` command, and a build
+or pipeline that names the old path needs the new one. This procedure follows
+from how sqlsc reads the folder; it has not been tested against a live database,
+so compare `sqlsc status` before and after.
+
 ## Commands
 
 | Command | What it does |
@@ -105,7 +121,7 @@ the Entra error `code` (for example `AADSTS70043`) when Azure gave one, and
 `"action": "sign_in"` when signing in is what fixes it. `sqlsc sign-in` is the
 command that does: it is the only one that ever opens a sign-in prompt, and it
 reports `sign_in_cancelled` when the prompt was closed, interrupted or not
-finished in time (`"code": "timeout"`).
+finished in time (`"code": "timeout"`). See *Signing in to Azure*.
 
 You are your git `user.email` for checkouts. `--as NAME` (or the `SQLSC_USER`
 environment variable) overrides it, for an agent or a shared machine.
@@ -169,6 +185,68 @@ host from the Fabric API, signed in the same way, with the contract's
 (`<display name>-<item id>`), which is not its display name. Add `server:` (and,
 for a SQL database, `database:`) in `sqlsc.yml` to skip the lookup. The Fabric system schemas
 `queryinsights` and `_rsc` are never scripted.
+
+## Signing in to Azure
+
+A target with `auth: entra` uses the sign-in the Azure CLI holds. Every command
+takes a token from it in the background and never prompts, so a refresh in the
+SSMS add-in, an agent's run and a CI job behave the same. When that sign-in has
+expired (a Conditional Access sign-in frequency rule, a revoked session, MFA
+that has to be answered again), the command stops with a `sign_in_required`
+error instead of a generic connection failure, and nothing is changed.
+
+Sign in again with:
+
+```powershell
+sqlsc sign-in --target dev
+```
+
+It runs `az login` for the target's `tenant_id` (when it has one) and for Azure
+SQL, which opens the sign-in prompt: a browser, or the Windows account picker.
+Then it takes a token exactly the way every other command does, and only that
+counts as success. A cached account, or `az login` ending without an error, is
+not enough. After it succeeds, run the command you wanted again.
+
+- The token never leaves sqlsc. It is handed to the database driver and nowhere
+  else: it is not printed, not logged, not returned in `--json`, not passed to
+  the SSMS add-in and not written to `sqlsc.yml`. `sign-in --json` answers with
+  the target, the tenant, `"verified": true` and when the token expires.
+- `sign-in` opens no database and writes nothing in the repo. It never signs
+  anyone out and never clears the Azure CLI's accounts.
+- It waits 300 seconds for the prompt (`--timeout SECONDS` changes that). On a
+  timeout or Ctrl-C (and on SIGTERM where the system has it) it ends `az`
+  together with whatever `az` started, and leaves the Azure CLI's sign-ins as
+  they were. The SSMS add-in's Cancel ends `sqlsc` and that `az` itself.
+- The Azure CLI is looked for on `PATH` only, never in the current folder or
+  the repo.
+- It is for targets that sign in to Azure; for a target with `auth: sql` or
+  `auth: windows` it stops with a `config` error.
+
+What each error `kind` means when a database cannot be opened:
+
+| `kind` | What happened | What to do |
+| --- | --- | --- |
+| `sign_in_required` | Azure wants a fresh interactive sign-in: the saved one expired or was revoked, MFA is needed, or nobody has signed in yet | `sqlsc sign-in --target NAME`, then run the command again |
+| `sign_in_cancelled` | Only from `sqlsc sign-in`: the prompt was closed or declined, the command was interrupted, or it was not finished in time (`"code": "timeout"`) | Nothing was changed; run `sqlsc sign-in` again when you can finish it |
+| `azure_cli_unavailable` | The Azure CLI (`az`), which holds the sign-in, is not installed or not on `PATH` | Install it (on Windows: `winget install --id Microsoft.AzureCLI -e`), open a new terminal, then `sqlsc sign-in` |
+| `database_access_denied` | The sign-in worked, but the account cannot open the database (no access, or the wrong database name) | Ask the database's owner for access; signing in again does not help |
+| `connect` | Anything else: the server does not answer, a firewall rule, a wrong password, or a sign-in that a policy blocks outright (a device that is not compliant, a tenant that was not found) | Read the message; it says what to check |
+
+With `--json` the error carries the same facts for a program:
+`{"ok": false, "error": {"kind": "sign_in_required", "message": …, "code": "AADSTS70043", "target": "dev", "action": "sign_in"}}`.
+`code` is the Entra error code when Azure gave one, `target` the target's name,
+and `action` is `sign_in` when signing in is what fixes it; a field that is not
+known is left out. The message keeps what the Azure CLI said, with Microsoft's
+trace and correlation ids for a support request, and never a token. The exit
+code is 2, as for every problem the user has to fix.
+
+`auth: entra` is the default for Azure SQL, Fabric and Synapse targets, and the
+mode `sqlsc sign-in` is for. `auth: entra-interactive` leaves the sign-in to the
+ODBC driver's own window, which the Azure CLI's sign-in does not feed, and it
+needs a `user:` on the target (see *Targets*).
+
+In the SSMS add-in a `sign_in_required` answer shows a **Sign in to Azure**
+button that runs this command (see `ssms/README.md`).
 
 ## Schemas
 

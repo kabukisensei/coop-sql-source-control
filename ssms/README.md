@@ -50,6 +50,47 @@ coop-agent and CI always agree.
   answers that Azure needs a fresh sign-in for the database (an expired sign-in,
   MFA). The status line names the target and the Entra error code. Clicking it
   runs `sqlsc sign-in` for that target; nothing is signed in before the click.
+  See *Signing in to Azure* below.
+
+## Signing in to Azure
+
+The window runs `sqlsc` in the background, and a background command never opens
+a sign-in prompt. When the Azure sign-in a target uses has expired, Refresh (or
+whichever command was running) stops, and the window shows:
+
+- the target's name and one sentence saying that Azure needs a sign-in, with the
+  Entra error code when there is one (for example `AADSTS70043`);
+- a **Sign in to Azure** button under the status line;
+- sqlsc's whole message in **Output**.
+
+Clicking the button runs `sqlsc sign-in` for that target: the Azure sign-in
+prompt opens (a browser, or the Windows account picker, possibly behind SSMS),
+and sqlsc then checks that a token can really be acquired. SSMS stays usable
+while it waits, and **Cancel** stops it, together with the `az` it started.
+
+What happens next:
+
+- **Refresh is run again once.** When Refresh is what failed and the sign-in
+  worked, the window refreshes by itself, one time, with no restart of SSMS. If
+  that refresh still fails, its error is shown; the window does not sign in or
+  refresh again on its own.
+- **Nothing that writes is run again.** When Commit, Get latest, Check out,
+  Check in, Undo checkout, Release or Track rows is what failed, the window says
+  that you are signed in and that the command was not run again. Run it again
+  yourself when you still want it: nothing was changed in the meantime.
+- **Cancelling changes nothing.** The status line says "Sign-in cancelled.
+  Nothing was changed.", and the button stays for another try.
+- **A sign-in that fails shows sqlsc's error as it is.**
+- **No access is not a sign-in problem.** When the sign-in works but the account
+  cannot open the database, the window shows that message and no button: signing
+  in again would not help, so it does not offer to. The same goes for a machine
+  without the Azure CLI, where the message says how to install it.
+
+The add-in never runs `az` itself, never signs anyone out, never clears
+accounts and never changes the target's `auth`. The token stays inside `sqlsc`:
+the add-in only learns whether the sign-in was verified. The button needs a
+`sqlsc` that has the `sign-in` command; an older one never asks for it, so it
+never appears.
 
 ## Install
 
