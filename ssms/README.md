@@ -47,8 +47,9 @@ coop-agent and CI always agree.
   takes someone else's checkout away (`sqlsc unlock --force`).
 - **Output**: diffs, the get-latest script, and connection errors.
 - **Initialize SQL Source Control…**: a button shown while no repo is open. It
-  sets a folder up for a database (`sqlsc init`). See *Setting up a new
-  database* below.
+  sets a folder up for a database (`sqlsc init`). On SSMS 22 the same dialog
+  opens from a database's right-click menu in Object Explorer. See *Setting up
+  a new database* below.
 - **Sign in to Azure**: a button that appears under the status line when sqlsc
   answers that Azure needs a fresh sign-in for the database (an expired sign-in,
   MFA). The status line names the target and the Entra error code. Clicking it
@@ -58,10 +59,17 @@ coop-agent and CI always agree.
 ## Setting up a new database
 
 **Initialize SQL Source Control…** links a local folder to a database, which is
-what `sqlsc init` does from a terminal. The button is in the window while no
-repo is open. The dialog asks for:
+what `sqlsc init` does from a terminal. There are two ways in:
 
-- **Server** and **Database**.
+- Right-click a database in Object Explorer and choose **Initialize SQL Source
+  Control...** (SSMS 22 only; see *The right-click entry* below).
+- The **Initialize SQL Source Control…** button in the window, shown while no
+  repo is open.
+
+Both open the same dialog. It asks for:
+
+- **Server** and **Database**: filled in and read-only when you came from Object
+  Explorer, typed in when you came from the button.
 - **Target name**: what `sqlsc.yml` calls this database (`dev` unless you change
   it). It starts with a letter and holds letters, digits, dots, dashes and
   underscores.
@@ -93,6 +101,28 @@ message as it is and stays open.
 
 A folder that already has an `sqlsc.yml` is never initialized again: the dialog
 says so and its button becomes **Open it**. `--force` is never used.
+
+### The right-click entry
+
+**Initialize SQL Source Control...** appears when you right-click a user
+database in Object Explorer (one database selected; not `master`, `model`,
+`msdb` or `tempdb`). It opens the SQL Source Control window and the dialog,
+with that server and database filled in.
+
+- **SSMS 22 only.** On any other host the entry is not added.
+- **It relies on SSMS internals.** SSMS builds a node's right-click menu while
+  it runs and gives extensions no supported way to add to it, so the add-in
+  finds Object Explorer's tree through parts of SSMS that are not public. An
+  SSMS update can change them. When that happens the entry is simply missing:
+  nothing else in SSMS or in the add-in is affected, and one line saying why is
+  written to the window's **Output** tab (and to the Visual Studio activity
+  log).
+- **The button is the fallback.** The **Initialize SQL Source Control…** button
+  in the window opens the same dialog and uses nothing of the above. It is
+  shown while no repo is open.
+
+For the entry to be there before anything of the add-in has been used, the
+add-in now loads when SSMS starts, in the background.
 
 ## Signing in to Azure
 
@@ -171,5 +201,7 @@ dotnet test ssms\Core.Tests
 
 `ssms/Core` holds everything that does not need SSMS (running `sqlsc`, reading
 its JSON, quoting arguments, settings, the rules for what follows a sign-in,
-the plan behind the Initialize dialog) and is compiled into the extension, so
-the add-in ships as one assembly.
+the plan behind the Initialize dialog, every decision about the right-click
+entry) and is compiled into the extension, so the add-in ships as one assembly.
+The extension references no SSMS assembly: what it needs from Object Explorer
+it finds by reflection, in `ObjectExplorerHook` alone.

@@ -178,3 +178,54 @@ def test_the_dialog_never_forces_and_runs_sqlsc_only_through_the_plan_and_the_ru
     assert '"init"' not in code and '"--' not in code, "the command is built in Core, never in the dialog"
     window = (SSMS_EXTENSION / "SourceControlControl.xaml.cs").read_text(encoding="utf-8")
     assert "new InitDialog(" in window and "await OpenRepoAsync(dialog.ConfigPath);" in window
+
+
+# --- the right-click entry in Object Explorer (SSMS 22 only) -------------------------------------
+
+
+def code_of(name: str) -> str:
+    """An extension source file without its comment lines."""
+    source = (SSMS_EXTENSION / name).read_text(encoding="utf-8")
+    return "\n".join(line for line in source.splitlines() if not line.strip().startswith("//"))
+
+
+def test_the_extension_names_no_ssms_assembly_at_compile_time():
+    """CI builds the add-in with the Visual Studio SDK alone. Object Explorer is reached by
+    reflection, with every SSMS name kept as text in Core."""
+    project = (SSMS_EXTENSION / "CoopSqlSourceControl.Extension.csproj").read_text(encoding="utf-8")
+    assert "SqlWorkbench" not in project and "Microsoft.SqlServer" not in project
+    references = re.findall(r'<(?:Package)?Reference Include="([^"]+)"', project)
+    assert "System.Windows.Forms" in references and "System.Drawing" in references
+    assert [name for name in references if name.startswith("Microsoft.")] == [
+        "Microsoft.CSharp",
+        "Microsoft.VisualStudio.SDK",
+        "Microsoft.VSSDK.BuildTools",
+    ], "no new package or assembly from outside .NET and the Visual Studio SDK"
+    for source in SSMS_EXTENSION.glob("*.cs"):
+        code = code_of(source.name)
+        assert "Microsoft.SqlServer" not in code, source.name
+        assert "IObjectExplorerService" not in code and "INodeInformation" not in code, source.name
+    support = (SSMS_CORE / "ObjectExplorerSupport.cs").read_text(encoding="utf-8")
+    assert '"Microsoft.SqlServer.Management.UI.VSIntegration.ObjectExplorer.IObjectExplorerService"' in support
+
+
+def test_only_the_hook_reflects_and_it_does_nothing_slow_in_a_right_click():
+    hook = code_of("ObjectExplorerHook.cs")
+    for asked_of_core in ("OffersInitialize(", "DelayBefore(", "ServiceTypeName", "MenuItemName", "MenuText"):
+        assert f"ObjectExplorerSupport.{asked_of_core}" in hook
+    for slow in ("File.", "Directory.", "Process.", "Thread.Sleep", ".Wait(", ".Result", "SqlConnection"):
+        assert slow not in hook, slow
+    assert hook.count("catch (Exception") >= 5, "every entry point from SSMS catches everything"
+    for other in ("SqlSourceControlPackage.cs", "SourceControlControl.xaml.cs", "InitDialog.xaml.cs"):
+        assert "BindingFlags" not in code_of(other) and "ContextMenuStrip" not in code_of(other), other
+
+
+def test_the_right_click_entry_and_the_dialog_share_one_name():
+    plan = (SSMS_CORE / "InitPlan.cs").read_text(encoding="utf-8")
+    support = (SSMS_CORE / "ObjectExplorerSupport.cs").read_text(encoding="utf-8")
+    assert 'public const string Title = "Initialize SQL Source Control";' in plan
+    assert 'public const string MenuText = InitPlan.Title + "...";' in support
+    window = (SSMS_EXTENSION / "SourceControlControl.xaml").read_text(encoding="utf-8")
+    assert 'Content="Initialize SQL Source Control…"' in window
+    dialog = (SSMS_EXTENSION / "InitDialog.xaml").read_text(encoding="utf-8")
+    assert 'Title="Initialize SQL Source Control"' in dialog

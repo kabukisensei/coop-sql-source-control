@@ -24,6 +24,7 @@ namespace CoopSqlSourceControl
         private SqlscClient client;
         private string configPath;
         private bool busy;
+        private bool started; // the window has finished what it does when it first loads
         private bool loadingTargets;
         private CancellationTokenSource running;
 
@@ -51,22 +52,36 @@ namespace CoopSqlSourceControl
                 SaveSettings();
             }
 
+            // Why the right-click entry in Object Explorer is not there, when that is so: one
+            // line, in Output, where the add-in's other details go.
+            if (ObjectExplorerHook.Note != null)
+            {
+                ShowOutput(ObjectExplorerHook.Note, switchTab: false);
+            }
+
             var exe = FindSqlsc();
             if (exe == null)
             {
                 ShowInitButton();
+                started = true;
                 return;
             }
 
-            await DescribeSqlscAsync(exe);
-            ShowRecent();
-            var last = settings.Recent.FirstOrDefault();
-            if (last != null)
+            try
             {
-                await OpenRepoAsync(last.ConfigPath);
+                await DescribeSqlscAsync(exe);
+                ShowRecent();
+                var last = settings.Recent.FirstOrDefault();
+                if (last != null)
+                {
+                    await OpenRepoAsync(last.ConfigPath);
+                }
             }
-
-            ShowInitButton();
+            finally
+            {
+                ShowInitButton();
+                started = true;
+            }
         }
 
         /// <summary>The "Initialize SQL Source Control" button is for a window with no repo open.</summary>
@@ -272,6 +287,21 @@ namespace CoopSqlSourceControl
         /// succeeds (or the folder already had an sqlsc.yml) that repo is opened here and
         /// refreshed, like any repo opened by hand.
         /// </summary>
+        /// <summary>
+        /// The same dialog for a database that was right-clicked in Object Explorer. That
+        /// click may be what created this window, which then first opens the repo it
+        /// remembers: this waits for that (half a minute at most) so the two do not cross.
+        /// </summary>
+        internal async Task InitializeFromObjectExplorerAsync(string server, string database)
+        {
+            for (var waited = 0; (!started || busy) && waited < 300; waited++)
+            {
+                await Task.Delay(100);
+            }
+
+            await InitializeRepoAsync(server, database);
+        }
+
         internal async Task InitializeRepoAsync(string server, string database)
         {
             // Reached from async void handlers: an exception escaping would reach SSMS's dispatcher.
