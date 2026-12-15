@@ -1850,7 +1850,7 @@ def _peek_locks(state: State, as_user: str | None) -> tuple[dict[ObjectKey, Lock
         target = cfg.target(cfg.lock_target) if cfg.lock_target else state.target
         locks.check_lock_target(target, configured=bool(cfg.lock_target))
     except (ConfigError, LockError) as exc:
-        problem = f"Checkouts could not be read: {exc}"
+        problem = scrub_secrets(f"Checkouts could not be read: {exc}")
         state.warnings.append(problem)
         state.checkouts = _checkouts(CHECKOUTS_NOT_CONFIGURED, cfg.lock_target or None, str(exc))
         return {}, who, problem
@@ -1861,7 +1861,7 @@ def _peek_locks(state: State, as_user: str | None) -> tuple[dict[ObjectKey, Lock
         finally:
             conn.close()
     except Exception as exc:  # connect or query failure
-        problem = f"Checkouts could not be read from '{target.name}': {_first_error_line(exc)}"
+        problem = scrub_secrets(f"Checkouts could not be read from '{target.name}': {_first_error_line(exc)}")
         state.warnings.append(problem)
         state.checkouts = _checkouts_failure(target.name, exc)
         return {}, who, problem

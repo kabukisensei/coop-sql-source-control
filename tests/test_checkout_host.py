@@ -21,6 +21,7 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -325,6 +326,38 @@ def test_nothing_that_looks_like_a_token_is_in_the_message(tmp_path, world):
     answer = status(tmp_path)
     assert answer["checkouts"]["state"] == "unreachable"
     assert samples.FAKE_JWT not in answer["checkouts"]["message"] and "[removed]" in answer["checkouts"]["message"]
+
+
+def test_checkout_token_is_absent_from_the_whole_status_document(tmp_path, world):
+    write_config(tmp_path, locks="shared")
+    world.lock_database = Database(RuntimeError(f"refused: Bearer {samples.FAKE_JWT}"))
+    answer = status(tmp_path)
+    assert samples.FAKE_JWT not in json.dumps(answer)
+    assert any("refused: Bearer [removed]" in warning for warning in answer["warnings"])
+
+
+def test_checkout_token_is_absent_from_text_status(tmp_path, world):
+    write_config(tmp_path, locks="shared")
+    world.lock_database = Database(RuntimeError(f"refused: Bearer {samples.FAKE_JWT}"))
+    result = run(tmp_path, "status", as_json=False)
+    assert result.exit_code == 0, result.output
+    for stream in (result.stdout, result.stderr):
+        assert samples.FAKE_JWT not in "".join(stream.split())
+    assert "refused: Bearer [removed]" in " ".join(result.stderr.split())
+
+
+def test_checkout_token_is_absent_from_the_commit_refusal(tmp_path, world):
+    write_config(tmp_path, locks="shared")
+    git_repo(tmp_path)
+    world.lock_database = Database(RuntimeError(f"refused: Bearer {samples.FAKE_JWT}"))
+    # fail scrubs again. Check the reason commit received as well as what it printed.
+    with patch.object(cli_mod, "fail", wraps=cli_mod.fail) as fail:
+        result = run(tmp_path, "commit", "-m", "first", "--as", "ada@example.com")
+    assert result.exit_code == 2, result.output
+    error = json.loads(result.stdout)["error"]
+    assert error["kind"] == "locks" and "refused: Bearer [removed]" in error["message"]
+    assert samples.FAKE_JWT not in error["message"]
+    assert samples.FAKE_JWT not in fail.call_args.args[2]
 
 
 def test_commit_says_what_it_always_said_when_the_checkout_database_is_down(tmp_path, world, monkeypatch):
