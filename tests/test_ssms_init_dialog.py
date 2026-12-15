@@ -264,10 +264,15 @@ def test_async_window_handlers_catch_failures_through_the_last_refresh():
     checked = set()
     for name, body in handlers:
         work = list(re.finditer(r"await (?:OpenRepoAsync|RefreshAsync|RunAsync|CheckinAsync)\(", body))
+        work.extend(re.finditer(r"await DescribeSqlscAsync\(", body))
+        work.sort(key=lambda match: match.start())
+        if re.search(r"\bawait\b", body):
+            assert re.search(r"\bcatch\s*\(", body), name
         if work:
             checked.add(name)
             assert "try" in body[: work[0].start()], name
             assert "catch (Exception" in body[work[-1].end() :], name
+    assert "OnLocateSqlsc" in checked
     assert {"OnLoaded", "OnSignIn", "OnDiff", "OnCheckinLocks"} <= checked
 
 

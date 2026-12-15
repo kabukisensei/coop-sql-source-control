@@ -166,19 +166,26 @@ namespace CoopSqlSourceControl
 
         private async void OnLocateSqlsc(object sender, RoutedEventArgs e)
         {
-            var dialog = new Microsoft.Win32.OpenFileDialog { Title = "Find sqlsc.exe", Filter = "sqlsc|sqlsc.exe;coop-sqlsc.exe|Programs|*.exe" };
-            if (dialog.ShowDialog() != true)
+            try
             {
-                return;
-            }
+                var dialog = new Microsoft.Win32.OpenFileDialog { Title = "Find sqlsc.exe", Filter = "sqlsc|sqlsc.exe;coop-sqlsc.exe|Programs|*.exe" };
+                if (dialog.ShowDialog() != true)
+                {
+                    return;
+                }
 
-            settings.SqlscPath = dialog.FileName;
-            SaveSettings();
-            var exe = FindSqlsc();
-            if (exe != null)
+                settings.SqlscPath = dialog.FileName;
+                SaveSettings();
+                var exe = FindSqlsc();
+                if (exe != null)
+                {
+                    await DescribeSqlscAsync(exe);
+                    Say("Using " + exe + ". Open a repo's sqlsc.yml to start.");
+                }
+            }
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
-                await DescribeSqlscAsync(exe);
-                Say("Using " + exe + ". Open a repo's sqlsc.yml to start.");
+                ShowUnexpectedError(exc);
             }
         }
 
@@ -305,7 +312,14 @@ namespace CoopSqlSourceControl
 
         private async void OnInitialize(object sender, RoutedEventArgs e)
         {
-            await InitializeRepoAsync(null, null);
+            try
+            {
+                await InitializeRepoAsync(null, null);
+            }
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
+            {
+                ShowUnexpectedError(exc);
+            }
         }
 
         /// <summary>
