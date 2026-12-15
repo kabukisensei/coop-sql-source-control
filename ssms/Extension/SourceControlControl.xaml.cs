@@ -54,6 +54,7 @@ namespace CoopSqlSourceControl
             var exe = FindSqlsc();
             if (exe == null)
             {
+                ShowInitButton();
                 return;
             }
 
@@ -64,6 +65,14 @@ namespace CoopSqlSourceControl
             {
                 await OpenRepoAsync(last.ConfigPath);
             }
+
+            ShowInitButton();
+        }
+
+        /// <summary>The "Initialize SQL Source Control" button is for a window with no repo open.</summary>
+        private void ShowInitButton()
+        {
+            InitButton.Visibility = configPath == null ? Visibility.Visible : Visibility.Collapsed;
         }
 
         /// <summary>The add-in's own version, for the line that names the sqlsc in use.</summary>
@@ -205,6 +214,7 @@ namespace CoopSqlSourceControl
             }
 
             configPath = path;
+            ShowInitButton();
             client = new SqlscClient(new SqlscRunner(exe), path);
             settings.Remember(path, null);
             SaveSettings();
@@ -245,6 +255,53 @@ namespace CoopSqlSourceControl
             SaveSettings();
             ClearRows(); // the last target's rows must not sit under this one's name
             await RefreshAsync();
+        }
+
+        // --- setting up a new repo ---------------------------------------------------------
+
+        private async void OnInitialize(object sender, RoutedEventArgs e)
+        {
+            await InitializeRepoAsync(null, null);
+        }
+
+        /// <summary>
+        /// Opens the "Initialize SQL Source Control" dialog. `server` and `database` are the
+        /// ones a database in Object Explorer was right-clicked for, or null when the
+        /// window's own button was used (then the person types them). The dialog runs
+        /// `sqlsc init`, which writes local files and never touches the database; when it
+        /// succeeds (or the folder already had an sqlsc.yml) that repo is opened here and
+        /// refreshed, like any repo opened by hand.
+        /// </summary>
+        internal async Task InitializeRepoAsync(string server, string database)
+        {
+            // Reached from async void handlers: an exception escaping would reach SSMS's dispatcher.
+            try
+            {
+                await Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                if (busy)
+                {
+                    Say("Another command is still running. Try again when it has finished.");
+                    return;
+                }
+
+                var exe = FindSqlsc();
+                if (exe == null)
+                {
+                    return;
+                }
+
+                var start = RepoFolder.NewRepoStartFolder(SolutionFolder(), configPath ?? settings.Recent.FirstOrDefault()?.ConfigPath);
+                var dialog = new InitDialog(new SqlscRunner(exe), server, database, start) { Owner = Window.GetWindow(this) };
+                if (dialog.ShowDialog() == true && !string.IsNullOrEmpty(dialog.ConfigPath))
+                {
+                    await OpenRepoAsync(dialog.ConfigPath);
+                }
+            }
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
+            {
+                Say("The add-in hit an unexpected error; details are in Output.");
+                ShowOutput(exc.ToString(), switchTab: false);
+            }
         }
 
         private void OnCancel(object sender, RoutedEventArgs e)
@@ -820,7 +877,7 @@ namespace CoopSqlSourceControl
             foreach (var button in new[]
             {
                 RefreshButton, CommitButton, GetLatestButton, DiffButton, CheckoutButton, CheckinButton, TrackRowsButton,
-                LockCheckinButton, UndoCheckoutButton, ForceReleaseButton,
+                LockCheckinButton, UndoCheckoutButton, ForceReleaseButton, InitButton,
             })
             {
                 button.IsEnabled = enabled;

@@ -46,11 +46,53 @@ coop-agent and CI always agree.
   releases, **Undo checkout** releases without committing, and **Release…**
   takes someone else's checkout away (`sqlsc unlock --force`).
 - **Output**: diffs, the get-latest script, and connection errors.
+- **Initialize SQL Source Control…**: a button shown while no repo is open. It
+  sets a folder up for a database (`sqlsc init`). See *Setting up a new
+  database* below.
 - **Sign in to Azure**: a button that appears under the status line when sqlsc
   answers that Azure needs a fresh sign-in for the database (an expired sign-in,
   MFA). The status line names the target and the Entra error code. Clicking it
   runs `sqlsc sign-in` for that target; nothing is signed in before the click.
   See *Signing in to Azure* below.
+
+## Setting up a new database
+
+**Initialize SQL Source Control…** links a local folder to a database, which is
+what `sqlsc init` does from a terminal. The button is in the window while no
+repo is open. The dialog asks for:
+
+- **Server** and **Database**.
+- **Target name**: what `sqlsc.yml` calls this database (`dev` unless you change
+  it). It starts with a letter and holds letters, digits, dots, dashes and
+  underscores.
+- **Kind**: always shown, to be checked. A server whose name ends
+  `.database.windows.net` is preselected as Azure SQL Database, with the note
+  "Detected from the server name". No other kind is guessed: for SQL Server,
+  Fabric and Synapse you choose it.
+- **Repo folder**: chosen with **Browse…**, which starts in the folder of the
+  open solution, else beside the repo opened last.
+- **Create a Git repo here**: offered only when the folder is not inside a Git
+  repository. It adds `--git-init` (`git init`, with no commit and no remote).
+
+The dialog shows the exact command it will run, for example:
+
+```
+sqlsc --json --config C:\Repos\Sales\sqlsc.yml init --target dev --kind azure_sql --server <server>.database.windows.net --database <database> --auth entra
+```
+
+`--auth entra` is added only for a kind whose sign-in is Entra by default
+(every kind but SQL Server). `entra-interactive` is never written from here: it
+needs a sign-in window, and sqlsc runs under SSMS without one.
+
+**Initialize** writes files in that folder only. It does not connect to the
+database and changes nothing in it. When it has finished, the new `sqlsc.yml`
+is opened in the window and compared (Refresh), which is the first time the
+database is contacted; if Azure needs a sign-in then, the **Sign in to Azure**
+button appears as usual. If `sqlsc` reports a problem, the dialog shows its
+message as it is and stays open.
+
+A folder that already has an `sqlsc.yml` is never initialized again: the dialog
+says so and its button becomes **Open it**. `--force` is never used.
 
 ## Signing in to Azure
 
@@ -128,5 +170,6 @@ dotnet test ssms\Core.Tests
 ```
 
 `ssms/Core` holds everything that does not need SSMS (running `sqlsc`, reading
-its JSON, quoting arguments, settings, the rules for what follows a sign-in) and
-is compiled into the extension, so the add-in ships as one assembly.
+its JSON, quoting arguments, settings, the rules for what follows a sign-in,
+the plan behind the Initialize dialog) and is compiled into the extension, so
+the add-in ships as one assembly.

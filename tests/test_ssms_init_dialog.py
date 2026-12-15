@@ -112,3 +112,69 @@ def test_a_target_name_the_dialog_refuses_would_not_read_back(tmp_path, name):
     except Exception:  # a ConfigError at best; a YAML word is not even that
         survived = False
     assert not survived
+
+
+# --- the add-in's own files, as far as they can be checked without building them ----------------
+
+SSMS_EXTENSION = SSMS_CORE.parent / "Extension"
+XAML_NS = "{http://schemas.microsoft.com/winfx/2006/xaml}"
+EVENTS = ("Click", "Closing", "Loaded", "SelectionChanged", "MouseDoubleClick", "TextChanged", "Checked", "Unchecked")
+# `SomethingBox.Text`, `OtherButton.Visibility`, ...: a control the code-behind expects the XAML to declare.
+CONTROL_USE = re.compile(
+    r"(?<![\w.])([A-Z]\w*(?:Box|Button|Text|Grid|Tab|Tabs|Note))\."
+    r"(?:Text|Visibility|IsEnabled|IsReadOnly|Content|ItemsSource|SelectedItems?|IsChecked|IsSelected|Clear|Focus"
+    r"|TextChanged|SelectionChanged|Checked|Unchecked)\b"
+)
+
+
+def xaml_files() -> list[Path]:
+    return sorted(SSMS_EXTENSION.glob("*.xaml"))
+
+
+def test_there_is_xaml_to_check():
+    assert {path.name for path in xaml_files()} >= {"SourceControlControl.xaml", "InitDialog.xaml"}
+
+
+@pytest.mark.parametrize("xaml", xaml_files(), ids=lambda path: path.name)
+def test_the_xaml_is_well_formed_and_agrees_with_its_code_behind(xaml):
+    """Not a build, which this machine cannot do, but the mistakes a build would catch
+    first: XML that does not parse, an event handler the code-behind does not have, and a
+    control the code-behind uses that the XAML does not name."""
+    from xml.etree import ElementTree
+
+    root = ElementTree.parse(xaml).getroot()
+    code = xaml.with_name(xaml.name + ".cs").read_text(encoding="utf-8")
+    assert root.get(f"{XAML_NS}Class").rsplit(".", 1)[-1] == xaml.stem
+    assert f"partial class {xaml.stem} " in code and "InitializeComponent();" in code
+
+    named = {element.get(f"{XAML_NS}Name") for element in root.iter()} - {None}
+    assert len(named) == sum(1 for element in root.iter() if element.get(f"{XAML_NS}Name")), "a name is used twice"
+    handlers = {element.get(event) for element in root.iter() for event in EVENTS} - {None}
+    assert handlers, "no event handler was found in the XAML"
+    for handler in sorted(handlers):
+        assert re.search(rf"\bvoid {handler}\(object sender, ", code), f"{xaml.name} names {handler}, which is missing"
+
+    used = set(CONTROL_USE.findall(code))
+    assert used, "no control was found in the code-behind; has the pattern stopped matching?"
+    assert used <= named, f"{xaml.name} does not name {sorted(used - named)}"
+
+
+def test_the_project_file_lists_every_source_file_of_the_extension():
+    """The extension's project is the old kind that names each file: one left out is not
+    compiled, and the build then fails somewhere else."""
+    project = (SSMS_EXTENSION / "CoopSqlSourceControl.Extension.csproj").read_text(encoding="utf-8")
+    for source in SSMS_EXTENSION.glob("*.cs"):
+        assert f'<Compile Include="{source.name}"' in project, source.name
+    for xaml in xaml_files():
+        assert f'<Page Include="{xaml.name}">' in project, xaml.name
+        assert f"<DependentUpon>{xaml.name}</DependentUpon>" in project, xaml.name
+
+
+def test_the_dialog_never_forces_and_runs_sqlsc_only_through_the_plan_and_the_runner():
+    source = (SSMS_EXTENSION / "InitDialog.xaml.cs").read_text(encoding="utf-8")
+    code = "\n".join(line for line in source.splitlines() if not line.strip().startswith("//"))  # comments aside
+    assert "--force" not in code and "Process.Start" not in code and "ProcessStartInfo" not in code
+    assert "InitPlan.Build(" in code and "runner.RunAsync(chosen.ConfigPath, chosen.Arguments" in code
+    assert '"init"' not in code and '"--' not in code, "the command is built in Core, never in the dialog"
+    window = (SSMS_EXTENSION / "SourceControlControl.xaml.cs").read_text(encoding="utf-8")
+    assert "new InitDialog(" in window and "await OpenRepoAsync(dialog.ConfigPath);" in window

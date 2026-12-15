@@ -69,6 +69,9 @@ namespace CoopSqlSourceControl.Core
         // target's name into sqlsc.yml as it is, so one of these would not come back as a name.
         private static readonly string[] YamlWords = { "true", "false", "yes", "no", "on", "off", "null" };
 
+        // Checked here, as text, so that joining the folder and the file name can never throw.
+        private static readonly char[] NotInAPath = { '<', '>', '|', '"', '*', '?' };
+
         private InitPlan(InitAction action, string problem, string configPath, IList<string> arguments)
         {
             Action = action;
@@ -133,6 +136,11 @@ namespace CoopSqlSourceControl.Core
             if (!IsFullPath(folder))
             {
                 return Invalid("The folder has to be a full path, such as C:\\Repos\\Sales.", null);
+            }
+
+            if (folder.IndexOfAny(NotInAPath) >= 0)
+            {
+                return Invalid("The folder's path has a character Windows does not allow in one (< > | \" * ?).", null);
             }
 
             var configPath = Path.Combine(folder, ConfigName);

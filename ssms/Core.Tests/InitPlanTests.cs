@@ -429,6 +429,11 @@ namespace CoopSqlSourceControl.Core.Tests
         [InlineData(".\\sales")]
         [InlineData("sales")]
         [InlineData("C:sales")]
+        [InlineData("C:\\repos\\sa<les")]
+        [InlineData("C:\\repos\\sales|x")]
+        [InlineData("C:\\repos\\\"sales\"")]
+        [InlineData("C:\\repos\\sales?")]
+        [InlineData("/home/ada/sa*les")]
         public void TheFolderHasToBeChosenAndBeAFullPath(string folder)
         {
             var request = Request();

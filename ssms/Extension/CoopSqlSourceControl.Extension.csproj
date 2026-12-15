@@ -60,9 +60,16 @@
     <Compile Include="SourceControlControl.xaml.cs">
       <DependentUpon>SourceControlControl.xaml</DependentUpon>
     </Compile>
+    <Compile Include="InitDialog.xaml.cs">
+      <DependentUpon>InitDialog.xaml</DependentUpon>
+    </Compile>
   </ItemGroup>
   <ItemGroup>
     <Page Include="SourceControlControl.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
+    <Page Include="InitDialog.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
@@ -84,6 +91,8 @@
     <Reference Include="System.Core" />
     <Reference Include="System.Data" />
     <Reference Include="System.Design" />
+    <!-- For the folder browser of the Initialize dialog (WPF on .NET Framework has none). -->
+    <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Xaml" />
     <Reference Include="System.Xml" />
     <Reference Include="WindowsBase" />
