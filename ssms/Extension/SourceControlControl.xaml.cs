@@ -337,6 +337,14 @@ namespace CoopSqlSourceControl
             await InitializeRepoAsync(server, database);
         }
 
+        /// <summary>
+        /// Opens the "Initialize SQL Source Control" dialog. `server` and `database` are the
+        /// ones a database in Object Explorer was right-clicked for, or null when the
+        /// window's own button was used (then the person types them). The dialog runs
+        /// `sqlsc init`, which writes local files and never touches the database; when it
+        /// succeeds (or the folder already had an sqlsc.yml) that repo is opened here and
+        /// refreshed, like any repo opened by hand.
+        /// </summary>
         internal async Task InitializeRepoAsync(string server, string database)
         {
             // Reached from async void handlers: an exception escaping would reach SSMS's dispatcher.
