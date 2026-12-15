@@ -81,11 +81,11 @@ Both open the same dialog. It asks for:
   open solution, else beside the repo opened last.
 - **Create a Git repo here**: offered only when the folder is not inside a Git
   repository. It adds `--git-init` (`git init`, with no commit and no remote).
-- **Shared checkout database (optional)** appears for a Synapse serverless SQL
-  pool or Fabric Lakehouse SQL endpoint. Neither can store the checkout table.
-  Enter both the shared server and database, then check the kind (Azure SQL
-  by default). If you leave both blank, the dialog warns before you initialize
-  that Refresh and `sqlsc status` work but Commit will be blocked.
+- **Shared checkout database (optional)** lets you name an approved shared
+  server and database. Check the kind and target name, which default to Azure
+  SQL and `checkout-locks`. Synapse serverless and Fabric Lakehouse SQL
+  endpoints cannot store the checkout table. If you leave both fields blank
+  for those kinds, the dialog warns that Refresh works but Commit is blocked.
 
 The dialog shows the exact command it will run, for example:
 
@@ -104,8 +104,38 @@ database is contacted; if Azure needs a sign-in then, the **Sign in to Azure**
 button appears as usual. If `sqlsc` reports a problem, the dialog shows its
 message as it is and stays open.
 
-A folder that already has an `sqlsc.yml` is never initialized again: the dialog
-says so and its button becomes **Open it**. `--force` is never used.
+### Opening or adding to an existing repo
+
+If the folder has `sqlsc.yml`, **Open it** opens and refreshes that repo.
+When the server and database are known and the local target list confirms
+they are new, **Add this database as a new target...** is available too.
+The dialog suggests a target name from the database. Check the name and kind,
+then review the file, line and read-only YAML returned by `sqlsc targets add`.
+Changing a field requires a fresh review. Only **Add to sqlsc.yml** runs
+the write and opens the repo for Refresh. The default target stays unchanged.
+
+If sqlsc cannot insert the lines safely, read the reason and use **Copy** to
+merge the proposal by hand. The add-in never writes the file itself. A file
+that changed after review needs a new proposal.
+
+### Choosing a checkout database
+
+Open **Repo settings...** to see the latest checkout state and the target,
+kind, server and database when known. An explicit checkout host is read-only
+here. To change it, edit `sqlsc.yml` and Refresh. If no shared host is set,
+choose **Set checkout database...**, enter the shared server and database,
+and check the kind and new target name. Setup uses the same fields and defaults.
+
+Choose an approved database the entire team can reach. Coop never provisions
+it. The first checkout creates the lock table and needs permission to do so.
+Share the same [repo scope](../README.md#a-shared-checkout-database) across clones.
+
+**Review proposed changes** shows both insertions before either runs. The
+second line number refers to the file after the first insertion. **Add to
+sqlsc.yml** runs `targets add` and then `locks set-target` with `--write`.
+Each file replacement is atomic. If the second step fails, check the file
+before continuing. The new target can remain without a `locks.target` entry.
+After success the add-in reopens the repo and refreshes.
 
 ### The right-click entry
 

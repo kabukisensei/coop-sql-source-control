@@ -166,6 +166,20 @@ def run(root: Path, *args: str, as_json: bool = True):
 
 
 def status(root: Path) -> dict:
+    """Verify the additive settings fields before checking the original exact JSON shape."""
+    answer = status_with_settings(root)
+    checkouts = answer["checkouts"]
+    cfg = config.load(config_path=root / "sqlsc.yml")
+    assert checkouts.pop("configured") is bool(cfg.lock_target)
+    name = checkouts["lock_target"]
+    if name in cfg.target_names():
+        target = cfg.target(name, lookup=False)
+        for field in ("kind", "server", "database"):
+            assert checkouts.pop(field) == getattr(target, field)
+    return answer
+
+
+def status_with_settings(root: Path) -> dict:
     result = run(root, "status", "--as", "ada@example.com")
     assert result.exit_code == 0, result.output
     return json.loads(result.stdout)
@@ -594,3 +608,43 @@ def test_an_existing_sqlsc_yml_is_refused_before_the_checkout_database_is_looked
     result = init(tmp_path, "--locks-server", SERVER)
     assert result.exit_code == 2
     assert "already exists" in json.loads(result.stdout)["error"]["message"]
+
+
+def test_checkout_settings_scrub_every_host_field_and_expose_no_credentials(tmp_path, world):
+    write_config(tmp_path, locks="shared")
+    path = tmp_path / "sqlsc.yml"
+    text = path.read_text().replace(SERVER, samples.FAKE_JWT).replace("Checkouts", "Bearer secret")
+    path.write_text(text.replace("    database: Bearer", "    user: <private>\n    database: Bearer"))
+    world.lock_database = Database(lock_table=[])
+    answer = status_with_settings(tmp_path)
+    assert answer["checkouts"] == {
+        "state": "ok",
+        "lock_target": "shared",
+        "message": None,
+        "configured": True,
+        "kind": "azure_sql",
+        "server": "[removed]",
+        "database": "Bearer [removed]",
+    }
+    assert samples.FAKE_JWT not in json.dumps(answer) and "<private>" not in json.dumps(answer)
+
+
+def test_local_target_list_for_setup_does_not_resolve_fabric_or_print_secrets(tmp_path, monkeypatch):
+    write_config(tmp_path)
+    path = tmp_path / "sqlsc.yml"
+    path.write_text(path.read_text().replace(SERVER, samples.FAKE_JWT))
+    monkeypatch.setattr(config, "_fill_fabric_server", lambda *_: pytest.fail("network lookup"))
+    result = run(tmp_path, "targets", "--local")
+    assert result.exit_code == 0 and samples.FAKE_JWT not in result.output
+    assert json.loads(result.stdout)["targets"][1]["server"] == "[removed]"
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_working_database_as_checkout_host_does_not_echo_tokens(tmp_path, world, as_json):
+    write_config(tmp_path, kind="azure_sql")
+    path = tmp_path / "sqlsc.yml"
+    path.write_text(path.read_text().replace(SERVERLESS, samples.FAKE_JWT))
+    result = run(tmp_path, "status", as_json=as_json)
+    assert result.exit_code == 0
+    assert samples.FAKE_JWT not in "".join(result.output.split())
+    assert "[removed]" in result.output

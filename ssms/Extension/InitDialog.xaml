@@ -10,7 +10,8 @@
        tested without SSMS. This file only lays the answers out. -->
   <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
   <StackPanel Margin="12">
-    <Grid>
+    <TextBlock x:Name="SettingsText" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,0,0,8" />
+    <Grid x:Name="InputsGrid">
       <Grid.ColumnDefinitions>
         <ColumnDefinition Width="Auto" />
         <ColumnDefinition Width="*" />
@@ -57,7 +58,7 @@
               ToolTip="The folder is not inside a Git repository; this also runs git init in it (no commit, no remote)" />
     <TextBlock x:Name="ExistingText" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,0,0,8" FontWeight="SemiBold" />
 
-    <!-- Only for a kind that cannot hold the checkout table (a Lakehouse endpoint, Synapse serverless). -->
+    <!-- Shared fields for setup and the open repo’s checkout settings. -->
     <GroupBox x:Name="LocksGroup" Header="Shared checkout database (optional)" Visibility="Collapsed"
               Margin="0,0,0,8" Padding="6">
       <StackPanel>
@@ -71,6 +72,7 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
           </Grid.RowDefinitions>
           <TextBlock Grid.Row="0" Grid.Column="0" Text="Server" VerticalAlignment="Center" Margin="0,0,10,6" />
           <TextBox x:Name="LocksServerBox" Grid.Row="0" Grid.Column="1" Margin="0,0,0,6"
@@ -81,13 +83,16 @@
           <TextBlock Grid.Row="2" Grid.Column="0" Text="Kind" VerticalAlignment="Center" Margin="0,0,10,0" />
           <ComboBox x:Name="LocksKindBox" Grid.Row="2" Grid.Column="1" DisplayMemberPath="Label"
                     AutomationProperties.Name="Kind of checkout database" />
+          <TextBlock Grid.Row="3" Grid.Column="0" Text="Target name" VerticalAlignment="Center" Margin="0,6,10,0" />
+          <TextBox x:Name="LocksNameBox" Grid.Row="3" Grid.Column="1" Margin="0,6,0,0"
+                   AutomationProperties.Name="Checkout target name" />
         </Grid>
       </StackPanel>
     </GroupBox>
     <!-- What sqlsc init will also say: status works, Commit is blocked until a checkout database is configured. -->
     <TextBlock x:Name="WarningText" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,0,0,8" />
 
-    <TextBlock Text="The command that will run" Margin="0,0,0,2" />
+    <TextBlock x:Name="CommandText" Text="The command that will run" Margin="0,0,0,2" />
     <TextBox x:Name="CommandBox" IsReadOnly="True" TextWrapping="Wrap" FontFamily="Consolas" FontSize="12"
              MinHeight="36" Margin="0,0,0,8" AutomationProperties.Name="The command that will run" />
 
@@ -97,11 +102,27 @@
     <TextBox x:Name="ErrorBox" IsReadOnly="True" TextWrapping="Wrap" Visibility="Collapsed" MaxHeight="140"
              VerticalScrollBarVisibility="Auto" Margin="0,0,0,8" AutomationProperties.Name="What sqlsc answered" />
 
-    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+    <StackPanel x:Name="ReviewPanel" Visibility="Collapsed">
+      <TextBlock x:Name="LocationText" TextWrapping="Wrap" Margin="0,0,0,6" />
+      <TextBox x:Name="ReviewBox" IsReadOnly="True" FontFamily="Consolas" MaxHeight="240" Margin="0,0,0,8"
+               HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
+               AutomationProperties.Name="Proposed YAML" />
+    </StackPanel>
+    <WrapPanel HorizontalAlignment="Right">
+      <Button x:Name="AddButton" Content="Add this database as a new target..." Click="OnAdd"
+              Visibility="Collapsed" Padding="8,2" Margin="0,0,6,0" />
+      <Button x:Name="SetCheckoutButton" Content="Set checkout database..." Click="OnSetCheckout"
+              Visibility="Collapsed" Padding="8,2" Margin="0,0,6,0" />
+      <Button x:Name="PreviewButton" Content="Review proposed changes" Click="OnPreview"
+              Visibility="Collapsed" Padding="8,2" Margin="0,0,6,0" />
+      <Button x:Name="ApplyButton" Content="Add to sqlsc.yml" Click="OnApply"
+              Visibility="Collapsed" Padding="8,2" Margin="0,0,6,0" />
+      <Button x:Name="CopyButton" Content="Copy" Click="OnCopy"
+              Visibility="Collapsed" Padding="8,2" Margin="0,0,6,0" />
       <Button x:Name="PrimaryButton" Content="Initialize" IsDefault="True" MinWidth="90" Padding="8,2"
               Margin="0,0,6,0" Click="OnPrimary" />
       <Button x:Name="CancelButton" Content="Cancel" IsCancel="True" MinWidth="70" Padding="8,2" />
-    </StackPanel>
+    </WrapPanel>
   </StackPanel>
   </ScrollViewer>
 </Window>

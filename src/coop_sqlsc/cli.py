@@ -576,20 +576,35 @@ def _write_sqlproj(
     return rel, details
 
 
+def _safe_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    return {key: scrub_secrets(value) if isinstance(value, str) else value for key, value in fields.items()}
+
+
 @main.group(invoke_without_command=True)
+@click.option("--local", is_flag=True, help="Skip Fabric lookups when inspecting a folder.")
 @click.pass_obj
-def targets(opts: Opts) -> None:
+def targets(opts: Opts, local: bool) -> None:
     """List the databases this repo can talk to."""
     if click.get_current_context().invoked_subcommand:
         return
-    cfg = _load_config(opts)
+    if local:
+        try:
+            cfg = config_mod.load(config_path=opts.config_path)
+        except (ConfigError, OSError, ValueError, RecursionError):
+            fail(opts, "config", "Cannot read the local configuration. Check sqlsc.yml and the coop contract.")
+            return
+    else:
+        cfg = _load_config(opts)
     rows: list[dict[str, Any]] = []
     for name in cfg.target_names():
         try:
-            rows.append({**cfg.target(name).summary(), "default": name == cfg.default_target, "problem": None})
+            rows.append(
+                {**cfg.target(name, lookup=not local).summary(), "default": name == cfg.default_target, "problem": None}
+            )
         except ConfigError as exc:
             rows.append({"name": name, "default": name == cfg.default_target, "problem": str(exc)})
-    emit(opts, {"command": "targets", "config": str(cfg.path), "targets": rows})
+    rows = [_safe_fields(row) for row in rows]
+    emit(opts, {"command": "targets", "config": scrub_secrets(str(cfg.path)), "targets": rows})
     if opts.as_json:
         return
     if not rows:
@@ -1948,6 +1963,7 @@ def _peek_locks(state: State, as_user: str | None) -> tuple[dict[ObjectKey, Lock
     has anything checked out" (#44), so it stops unless --force."""
     cfg = state.config
     who = locks.current_user(cfg.root, as_user)
+    target = None
     try:
         target = cfg.target(cfg.lock_target) if cfg.lock_target else state.target
         locks.check_lock_target(target, configured=bool(cfg.lock_target))
@@ -1955,6 +1971,7 @@ def _peek_locks(state: State, as_user: str | None) -> tuple[dict[ObjectKey, Lock
         problem = scrub_secrets(f"Checkouts could not be read: {exc}")
         state.warnings.append(problem)
         state.checkouts = _checkouts(CHECKOUTS_NOT_CONFIGURED, cfg.lock_target or None, str(exc))
+        _checkout_settings(state.checkouts, cfg, target if cfg.lock_target else None)
         return {}, who, problem
     try:
         conn = open_connection(target)
@@ -1966,8 +1983,10 @@ def _peek_locks(state: State, as_user: str | None) -> tuple[dict[ObjectKey, Lock
         problem = scrub_secrets(f"Checkouts could not be read from '{target.name}': {_first_error_line(exc)}")
         state.warnings.append(problem)
         state.checkouts = _checkouts_failure(target.name, exc)
+        _checkout_settings(state.checkouts, cfg, target)
         return {}, who, problem
     state.checkouts = _checkouts(CHECKOUTS_OK, target.name)
+    _checkout_settings(state.checkouts, cfg, target)
     return {lock.key: lock for lock in rows}, who, None
 
 
@@ -1980,13 +1999,20 @@ CHECKOUTS_SIGN_IN_REQUIRED = "sign_in_required"  # Azure wants a fresh sign-in f
 _READ_DENIED = ("permission was denied", "(229)", "(916)")  # SELECT denied; not allowed into the database
 
 
+def _checkout_settings(info: dict[str, Any], cfg: config_mod.Config, target: config_mod.Target | None) -> None:
+    # An effective lock_target can be the working target without any explicit locks.target.
+    info["configured"] = bool(cfg.lock_target)
+    if target is not None:
+        info.update(kind=target.kind, server=scrub_secrets(target.server), database=scrub_secrets(target.database))
+
+
 def _checkouts(state: str, lock_target: str | None, message: str | None = None, code: str = "") -> dict[str, Any]:
     """status's `checkouts` object. `lock_target` is the target the checkouts are (to be)
     read from, None when sqlsc.yml names none and the working target cannot hold them.
     `code` (an Entra error code) is there only when one is known."""
     found: dict[str, Any] = {
         "state": state,
-        "lock_target": lock_target,
+        "lock_target": scrub_secrets(lock_target) if lock_target else None,
         "message": scrub_secrets(message) if message else None,
     }
     if code:
@@ -2185,7 +2211,11 @@ class State:
         return self.config.scripts_dir
 
     def header(self) -> dict[str, Any]:
-        return {"target": self.target.summary(), "folder": str(self.scripts_dir), "layout": layout_mod.active_layout()}
+        return {
+            "target": _safe_fields(self.target.summary()),
+            "folder": scrub_secrets(str(self.scripts_dir)),
+            "layout": layout_mod.active_layout(),
+        }
 
     def changes(self) -> list[Change]:
         """The differences, with the side that moved; also brings the sync record up to date."""
@@ -2832,8 +2862,8 @@ def _filter(changes: list[Change], objects: tuple[str, ...]) -> list[Change]:
 def _print_header(state: State) -> None:
     t = state.target
     console.print(
-        f"[bold]{escape(t.label)}[/] {escape(t.server)} / {escape(t.database)}  "
-        f"[dim]({escape(t.name)}) ↔ {escape(str(state.scripts_dir))}[/]"
+        f"[bold]{escape(t.label)}[/] {escape(scrub_secrets(t.server))} / {escape(scrub_secrets(t.database))}  "
+        f"[dim]({escape(scrub_secrets(t.name))}) ↔ {escape(scrub_secrets(str(state.scripts_dir)))}[/]"
     )
 
 

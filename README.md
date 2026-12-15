@@ -73,7 +73,12 @@ already on disk. Install Git and run `git init` in that folder. Omit
 
 Initialize makes no database connection. The add-in opens `sqlsc.yml` and
 runs **Refresh** afterward. If the folder already has `sqlsc.yml`, choose
-**Open it** to open and refresh the existing setup.
+**Open it** to open and refresh the existing setup. When the server and
+database are known and absent from the local target list, you can also choose
+**Add this database as a new target...**. Check the suggested name and kind.
+Review the proposed YAML, file and line, then select **Add to sqlsc.yml**.
+If sqlsc refuses an automatic edit, **Copy** gives you the proposed text to
+merge by hand. See [Changing an existing sqlsc.yml](#changing-an-existing-sqlscyml).
 
 ### Start from a terminal
 
@@ -582,10 +587,20 @@ set. Configure that target in `sqlsc.yml` if it needs SQL authentication.
 `init` connects to neither database. With a checkout target configured,
 `sqlsc --json init` includes its name in `locks_target`.
 
+In SSMS, use **Repo settings...** in the open repo to see the checkout
+database and the result of the last Refresh. If no shared host is set,
+choose **Set checkout database...**. Enter the approved shared server and
+database, check the kind and choose a new target name. The defaults are
+Azure SQL and `checkout-locks`. Review both the new target and `locks.target`
+before choosing **Add to sqlsc.yml**. The two edits run in order. If the
+second fails, the target remains and the dialog tells you to check
+`locks.target`. To change a host already set, edit `sqlsc.yml` by hand.
+The same optional checkout fields are available during Initialize.
+
 On **Refresh**, the SSMS add-in shows checkout problems alongside the
 comparison. **Copy example** copies placeholder YAML for a missing setup.
 Merge the new entry into the existing `targets:` block, set `locks.target`
-and fill in the placeholders. The add-in leaves the file alone. If Azure
+and fill in the placeholders. Copying the example leaves the file alone. If Azure
 requests a fresh sign-in for the checkout target, **Sign in to Azure** retries
 Refresh once after verification. If the database denies access, the banner
 shows the error without a sign-in button.
@@ -593,7 +608,7 @@ shows the error without a sign-in button.
 `sqlsc --json status` includes a `checkouts` object like this one.
 
 ```json
-{"checkouts": {"state": "not_configured", "lock_target": null, "message": "…"}}
+{"checkouts": {"state": "not_configured", "lock_target": null, "message": "…", "configured": false}}
 ```
 
 | `state` | Meaning |
@@ -605,7 +620,9 @@ shows the error without a sign-in button.
 | `sign_in_required` | Azure wants a fresh sign-in for it; `sqlsc sign-in --target <lock_target>` |
 
 `lock_target` names the configured target or the working target if it can
-hold the table. It is `null` when neither is available. `message` gives the
+hold the table. It is `null` when neither is available. `configured` says
+whether `locks.target` was set explicitly. When the host is known, `kind`,
+`server` and `database` identify it. `message` gives the
 sanitized reason for a failure and is `null` on success. `code` appears when
 Azure supplies an Entra error code. The existing `warnings` list still carries
 the text warning. Use `checkouts.state` to decide what action to offer.

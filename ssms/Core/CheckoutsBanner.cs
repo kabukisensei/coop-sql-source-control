@@ -23,6 +23,10 @@ namespace CoopSqlSourceControl.Core
         }
 
         public string State { get; }
+        public string Kind { get; private set; }
+        public string Server { get; private set; }
+        public string Database { get; private set; }
+        public bool? Configured { get; private set; }
 
         /// <summary>The target the checkouts are read from; null when sqlsc.yml names none that can hold them.</summary>
         public string LockTarget { get; }
@@ -42,7 +46,13 @@ namespace CoopSqlSourceControl.Core
                 return null;
             }
 
-            return new CheckoutsInfo(Text(block, "state"), Text(block, "lock_target"), Text(block, "message"), Text(block, "code"));
+            return new CheckoutsInfo(Text(block, "state"), Text(block, "lock_target"), Text(block, "message"), Text(block, "code"))
+            {
+                Kind = Text(block, "kind"),
+                Server = Text(block, "server"),
+                Database = Text(block, "database"),
+                Configured = block["configured"]?.Type == JTokenType.Boolean ? (bool?)block["configured"] : null,
+            };
         }
 
         /// <summary>A text field; null when it is absent, null, empty or not a plain value.</summary>

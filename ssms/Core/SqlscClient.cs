@@ -22,6 +22,21 @@ namespace CoopSqlSourceControl.Core
             return Run(token, "targets");
         }
 
+        public Task<CliResult> LocalTargetsAsync(CancellationToken token)
+        {
+            return Run(token, "targets", "--local");
+        }
+
+        public Task<CliResult> TargetsAddAsync(TargetPlan plan, string revision, CancellationToken token)
+        {
+            return Run(token, plan.AddArguments(revision));
+        }
+
+        public Task<CliResult> LocksSetTargetAsync(string name, string revision, CancellationToken token)
+        {
+            return Run(token, TargetPlan.LocksArguments(name, revision));
+        }
+
         public Task<CliResult> StatusAsync(string target, CancellationToken token)
         {
             return Run(token, "status", "--target", target);

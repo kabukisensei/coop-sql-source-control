@@ -46,6 +46,8 @@ namespace CoopSqlSourceControl.Core
         public string LocksDatabase { get; set; }
 
         public string LocksKind { get; set; }
+
+        public string LocksName { get; set; }
     }
 
     /// <summary>
@@ -74,7 +76,7 @@ namespace CoopSqlSourceControl.Core
             "Initialize writes files in this folder only. It does not connect to the database and changes nothing in it.";
 
         public const string ExistingRepoText =
-            "This folder already has an sqlsc.yml, so there is nothing to initialize. Open it to use that repo.";
+            "This folder already has an sqlsc.yml. Open it to use the existing setup.";
 
         /// <summary>The one sentence over the dialog's "Shared checkout database" boxes.</summary>
         public const string CheckoutDatabaseText =
@@ -229,7 +231,8 @@ namespace CoopSqlSourceControl.Core
             }
 
             // The shared checkout database: both of its names, or neither.
-            if (HasControlCharacter(request.LocksServer) || HasControlCharacter(request.LocksDatabase) || HasControlCharacter(request.LocksKind))
+            if (HasControlCharacter(request.LocksServer) || HasControlCharacter(request.LocksDatabase) || HasControlCharacter(request.LocksKind)
+                || HasControlCharacter(request.LocksName))
             {
                 return Invalid(ControlCharacterProblem("checkout database setting"), configPath);
             }
@@ -239,28 +242,17 @@ namespace CoopSqlSourceControl.Core
             string warning = null;
             if (locksServer.Length > 0 || locksDatabase.Length > 0)
             {
-                if (locksServer.Length == 0 || locksDatabase.Length == 0)
+                try
                 {
-                    return Invalid("A shared checkout database needs both its server and its database (or leave both empty).", configPath);
+                    var shared = new TargetPlan(request.LocksName ?? TargetPlan.CheckoutName,
+                        string.IsNullOrWhiteSpace(request.LocksKind) ? TargetKinds.AzureSql : request.LocksKind,
+                        locksServer, locksDatabase, true);
+                    arguments.AddRange(shared.InitLocksArguments(target));
                 }
-
-                if (target == "checkout-locks")
+                catch (ArgumentException exc)
                 {
-                    return Invalid("Choose a different working target name. The shared checkout database uses checkout-locks.", configPath);
+                    return Invalid(exc.Message, configPath);
                 }
-
-                var locksKind = TargetKinds.Find(string.IsNullOrWhiteSpace(request.LocksKind) ? TargetKinds.AzureSql : request.LocksKind);
-                if (locksKind == null || !locksKind.Tables)
-                {
-                    return Invalid("Choose a kind for the checkout database that can hold a table.", configPath);
-                }
-
-                arguments.Add("--locks-server");
-                arguments.Add(locksServer);
-                arguments.Add("--locks-database");
-                arguments.Add(locksDatabase);
-                arguments.Add("--locks-kind");
-                arguments.Add(locksKind.Name);
             }
             else if (!kind.Tables)
             {

@@ -44,6 +44,7 @@
     <ComboBox x:Name="RepoBox" Grid.Row="0" Grid.Column="1" Margin="0,0,6,6" SelectionChanged="OnRepoChanged"
               ToolTip="The sqlsc.yml of the repo this database is kept in" />
     <StackPanel Grid.Row="0" Grid.Column="2" Orientation="Horizontal" Margin="0,0,0,6">
+      <Button x:Name="SettingsButton" Content="Repo settings..." Click="OnSettings" Visibility="Collapsed" />
       <Button Content="Open…" Click="OnOpenRepo" ToolTip="Pick a repo's sqlsc.yml" />
       <Button x:Name="LocateButton" Content="Find sqlsc…" Click="OnLocateSqlsc" Visibility="Collapsed"
               ToolTip="sqlsc is not on PATH; point to sqlsc.exe" Margin="0" />

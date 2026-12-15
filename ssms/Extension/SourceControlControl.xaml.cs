@@ -36,6 +36,7 @@ namespace CoopSqlSourceControl
         // Set while the checkouts banner says Azure needs a sign-in for the checkout database:
         // the Sign in to Azure button stays offered for it as long as the banner stands.
         private string checkoutsSignInTarget;
+        private CheckoutsInfo checkoutSettings;
 
         public SourceControlControl()
         {
@@ -96,6 +97,7 @@ namespace CoopSqlSourceControl
         private void ShowInitButton()
         {
             InitButton.Visibility = configPath == null ? Visibility.Visible : Visibility.Collapsed;
+            SettingsButton.Visibility = configPath == null ? Visibility.Collapsed : Visibility.Visible;
         }
 
         /// <summary>The add-in's own version, for the line that names the sqlsc in use.</summary>
@@ -367,6 +369,11 @@ namespace CoopSqlSourceControl
                 var dialog = new InitDialog(new SqlscRunner(exe), server, database, start) { Owner = Window.GetWindow(this) };
                 if (dialog.ShowDialog() == true && !string.IsNullOrEmpty(dialog.ConfigPath))
                 {
+                    if (dialog.AddedTarget != null)
+                    {
+                        settings.Remember(dialog.ConfigPath, dialog.AddedTarget);
+                    }
+
                     await OpenRepoAsync(dialog.ConfigPath);
                 }
             }
@@ -374,6 +381,34 @@ namespace CoopSqlSourceControl
             {
                 Say("The add-in hit an unexpected error; details are in Output.");
                 ShowOutput(exc.ToString(), switchTab: false);
+            }
+        }
+
+        private async void OnSettings(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                if (busy || configPath == null)
+                {
+                    return;
+                }
+
+                var exe = FindSqlsc();
+                if (exe == null)
+                {
+                    return;
+                }
+
+                var dialog = InitDialog.RepoSettings(new SqlscRunner(exe), configPath, checkoutSettings);
+                dialog.Owner = Window.GetWindow(this);
+                if (dialog.ShowDialog() == true)
+                {
+                    await OpenRepoAsync(dialog.ConfigPath);
+                }
+            }
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
+            {
+                ShowUnexpectedError(exc);
             }
         }
 
@@ -423,6 +458,7 @@ namespace CoopSqlSourceControl
             // An incomplete comparison is not a match, whatever the changes list holds (#114).
             var details = StatusReport.Details(result.Json);
             var checkouts = StatusReport.Checkouts(result.Json);
+            checkoutSettings = checkouts;
             var banner = CheckoutsBanner.For(checkouts);
             if (banner != null && checkouts.Message != null)
             {
@@ -1131,7 +1167,7 @@ namespace CoopSqlSourceControl
             foreach (var button in new[]
             {
                 RefreshButton, CommitButton, GetLatestButton, DiffButton, CheckoutButton, CheckinButton, TrackRowsButton,
-                LockCheckinButton, UndoCheckoutButton, ForceReleaseButton, InitButton, CopyExampleButton,
+                LockCheckinButton, UndoCheckoutButton, ForceReleaseButton, InitButton, SettingsButton, CopyExampleButton,
             })
             {
                 button.IsEnabled = enabled;
@@ -1163,6 +1199,7 @@ namespace CoopSqlSourceControl
 
         private void ClearRows()
         {
+            checkoutSettings = null;
             ChangesGrid.ItemsSource = null;
             LocksGrid.ItemsSource = null;
             HideCheckouts(); // what was said about the checkouts belonged to those rows

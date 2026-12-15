@@ -316,3 +316,20 @@ def test_the_right_click_entry_and_the_dialog_share_one_name():
     assert 'Content="Initialize SQL Source Control…"' in window
     dialog = (SSMS_EXTENSION / "InitDialog.xaml").read_text(encoding="utf-8")
     assert 'Title="Initialize SQL Source Control"' in dialog
+
+
+def test_existing_repo_reviews_are_local_and_only_apply_on_the_confirmation_click():
+    dialog = code_of("InitDialog.xaml.cs")
+    window = code_of("SourceControlControl.xaml.cs")
+    for source in (dialog, window):
+        assert "File.Write" not in source and "File.Replace" not in source
+    assert "await editClient.LocalTargetsAsync(" in dialog
+    assert "RepoActions.CanAdd(" in dialog and "RepoActions.CanSetCheckout(" in dialog
+    assert "await editClient.TargetsAddAsync(proposed, null," in dialog
+    assert dialog.count("review.ApplyAsync(") == 1
+    apply = dialog.split("private async void OnApply(", 1)[1].split("\n        }", 1)[0]
+    assert "review.ApplyAsync(true, editClient.TargetsAddAsync, editClient.LocksSetTargetAsync" in apply
+    assert "InitDialog.RepoSettings(" in window and "checkoutSettings = checkouts;" in window
+    xaml = (SSMS_EXTENSION / "InitDialog.xaml").read_text(encoding="utf-8")
+    assert 'x:Name="ReviewBox" IsReadOnly="True"' in xaml
+    assert 'Content="Add to sqlsc.yml" Click="OnApply"' in xaml
