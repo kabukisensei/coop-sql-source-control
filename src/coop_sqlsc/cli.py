@@ -2,7 +2,9 @@
 
 Every command prints a readable summary for people, and the same facts as one
 JSON document with `--json` for coop-agent, CI and the SSMS add-in. No command
-ever prompts, so all of them run unattended.
+ever prompts, so all of them run unattended. The one exception is `sign-in`,
+which exists to put the Azure sign-in prompt in front of a person: it is only
+ever run because someone asked for it.
 
 Exit codes: 0 done, 1 differences found (only with --exit-code), 2 a problem the
 user has to fix (config, sign-in, connection), 3 the comparison was incomplete,
@@ -21,13 +23,15 @@ from pathlib import Path
 from typing import Any
 
 import click
+import yaml
 from rich.console import Console
 from rich.markup import escape
 from rich.syntax import Syntax
 from rich.table import Table as RichTable
 
-from . import __version__, git_ops, locks
+from . import __version__, config_edit, git_ops, locks
 from . import config as config_mod
+from . import connect as connect_mod
 from . import data as data_mod
 from . import dependencies as deps_mod
 from . import layout as layout_mod
@@ -47,7 +51,7 @@ from .compare import (
     summarize,
 )
 from .config import KINDS, ConfigError
-from .connect import ConnectError, open_connection
+from .connect import ConnectError, open_connection, scrub_secrets
 from .deploy import GUARDED_KINDS, Plan, apply, build_plan, migration_steps
 from .layout import (
     delete_object,
@@ -110,12 +114,27 @@ def emit(opts: Opts, payload: dict[str, Any]) -> None:
         sys.stdout.write(json.dumps({"ok": True, **payload}, indent=2) + "\n")
 
 
-def fail(opts: Opts, kind: str, message: str) -> None:
+def fail(opts: Opts, kind: str, message: str, *, code: str = "", target: str = "", action: str = "") -> None:
+    """Reports a problem and exits 2. `code` (an Entra error code), `target` (the target's
+    name) and `action` (what fixes it, e.g. "sign_in") join the JSON error when known."""
+    message = scrub_secrets(message)
     if opts.as_json:
-        sys.stdout.write(json.dumps({"ok": False, "error": {"kind": kind, "message": message}}, indent=2) + "\n")
+        error = {"kind": kind, "message": message}
+        error.update({key: value for key, value in (("code", code), ("target", target), ("action", action)) if value})
+        sys.stdout.write(json.dumps({"ok": False, "error": error}, indent=2) + "\n")
     else:
         err_console.print(f"[bold red]✗[/] {escape(message)}")
     sys.exit(2)
+
+
+def fail_connect(opts: Opts, exc: Exception) -> None:
+    """Reports a target that could not be opened. A ConnectError names its own kind
+    (`connect`, or `sign_in_required`, `azure_cli_unavailable`, `database_access_denied`
+    where that is certain) with the Entra code and target; a ConfigError raised while
+    connecting (a password that is not set) stays `connect`."""
+    if isinstance(exc, ConnectError):
+        fail(opts, exc.kind, str(exc), code=exc.code, target=exc.target, action=exc.action)
+    fail(opts, "connect", str(exc))
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
@@ -142,6 +161,7 @@ def main(ctx: click.Context, as_json: bool, config_path: Path | None) -> None:
       sqlsc checkout X     tell the team you are editing X
       sqlsc checkin        commit what you checked out and release it
       sqlsc sqlproj        a SQL project so `dotnet build` compiles the repo
+      sqlsc sign-in        sign in to Azure when a command says it is needed
     """
     _printable_output()
     ctx.obj = Opts(as_json=as_json, config_path=config_path)
@@ -149,17 +169,30 @@ def main(ctx: click.Context, as_json: bool, config_path: Path | None) -> None:
 
 # --- init / targets --------------------------------------------------------------
 
+DEFAULT_LOCKS_KIND = "azure_sql"
+DEFAULT_LOCKS_NAME = "checkout-locks"
+
 
 @main.command()
 @click.option(
-    "--folder", default="database", show_default=True, help="Folder for object scripts, relative to the repo."
+    "--folder",
+    help="Folder for object scripts, relative to the repo. Default: the database's name for a new repo "
+    "(`database` when it has none usable); a repo that already has its scripts keeps their folder.",
 )
 @click.option("--target", "target_name", default="dev", show_default=True, help="Name of the default target.")
 @click.option("--kind", type=click.Choice(list(KINDS)), help="Kind of database (skip to use coop's sql_targets).")
 @click.option("--server", help="Server host, e.g. myserver.database.windows.net or localhost,1433.")
 @click.option("--database", help="Database, warehouse or lakehouse name.")
-@click.option("--auth", type=click.Choice(config_mod.AUTH_MODES), help="How to sign in (default depends on kind).")
-@click.option("--user", help="User name for SQL authentication.")
+@click.option(
+    "--auth",
+    type=click.Choice(config_mod.AUTH_MODES),
+    help="How to sign in (default depends on kind: entra, the Azure CLI's sign-in, for Azure SQL and Fabric).",
+)
+@click.option(
+    "--user",
+    help="User name for SQL authentication (required), or the account entra-interactive offers at its prompt "
+    "(optional).",
+)
 @click.option("--trust-server-certificate", is_flag=True, help="Accept a self-signed certificate (local dev only).")
 @click.option(
     "--schema", "schemas", multiple=True, help="Keep only this schema (repeat for more). Default: the whole database."
@@ -173,10 +206,36 @@ def main(ctx: click.Context, as_json: bool, config_path: Path | None) -> None:
 )
 @click.option("--force", is_flag=True, help="Overwrite an existing sqlsc.yml.")
 @click.option("--sqlproj", "with_sqlproj", is_flag=True, help="Also write a SQL project for a compile check.")
+@click.option(
+    "--git-init",
+    "git_init",
+    is_flag=True,
+    help="Also run `git init` in the repo folder when it is not inside a Git repository yet "
+    "(no commit, no remote, no settings).",
+)
+@click.option(
+    "--locks-server",
+    help="Server of a shared checkout database: a second target that only holds the checkout table. "
+    "For a kind that cannot hold it (a Lakehouse endpoint, Synapse serverless). Needs --locks-database.",
+)
+@click.option("--locks-database", help="Database of the shared checkout database. Needs --locks-server.")
+@click.option(
+    "--locks-kind",
+    type=click.Choice(list(KINDS)),
+    help=f"Kind of the shared checkout database; it has to be able to hold a table. Default: {DEFAULT_LOCKS_KIND}.",
+)
+@click.option(
+    "--locks-auth",
+    type=click.Choice(config_mod.AUTH_MODES),
+    help="How to sign in to the shared checkout database (default depends on its kind, as for --auth).",
+)
+@click.option(
+    "--locks-name", help=f"Name of the target for the shared checkout database. Default: {DEFAULT_LOCKS_NAME}."
+)
 @click.pass_obj
 def init(
     opts: Opts,
-    folder: str,
+    folder: str | None,
     layout: str | None,
     target_name: str,
     kind: str | None,
@@ -189,20 +248,39 @@ def init(
     exclude_schemas: tuple[str, ...],
     force: bool,
     with_sqlproj: bool,
+    git_init: bool,
+    locks_server: str | None,
+    locks_database: str | None,
+    locks_kind: str | None,
+    locks_auth: str | None,
+    locks_name: str | None,
 ) -> None:
-    """Link this repo to a database by writing sqlsc.yml."""
+    """Link this repo to a database by writing sqlsc.yml.
+
+    Nothing is connected to: init only writes files. A kind that cannot hold the checkout
+    table (a Lakehouse endpoint, Synapse serverless) needs a shared checkout database
+    before Commit works; --locks-server and --locks-database write one as a second target.
+    """
     path = (opts.config_path or Path.cwd() / config_mod.CONFIG_NAME).resolve()
     if path.exists() and not force:
         fail(opts, "config", f"{path} already exists. Use --force to replace it.")
+    locks_target, locks_entry = _locks_host(
+        opts, target_name, locks_server, locks_database, locks_kind, locks_auth, locks_name
+    )
     entry: dict[str, Any] | None = None
     if kind or server or database:
         entry = {"kind": kind, "server": server, "database": database, "auth": auth, "user": user}
         if trust_server_certificate:
             entry["trust_server_certificate"] = True
         try:
-            config_mod.build_target(target_name, entry)
+            built = config_mod.build_target(target_name, entry)
         except ConfigError as exc:
             fail(opts, "config", str(exc))
+            raise
+        # A target that signs in with Entra by default has that written down, so a reader
+        # of sqlsc.yml sees `auth: entra` rather than having to know the default.
+        if not auth and built.auth == "entra":
+            entry["auth"] = built.auth
     else:
         coop = config_mod.find_coop_contract(path.parent)
         if coop is None:
@@ -213,6 +291,13 @@ def init(
                 "(or run this inside a repo that has coop's .coop/project.yml).",
             )
     filters = {k: list(v) for k, v in (("schemas", schemas), ("exclude_schemas", exclude_schemas)) if v}
+    # A new repo's scripts folder is named after its database (Aaron, 2026-12): a repo
+    # called Sales with a folder called Sales reads better than one called `database`.
+    # Scripts that are already somewhere stay there, and --folder always wins.
+    if folder is None:
+        folder = config_mod.folder_for_init(
+            path, target_name, entry, lambda candidate: bool(layout_mod.sql_files(candidate))
+        )
     # A folder that already holds object files keeps their layout; an empty one gets the
     # `schema` layout SSMS, SqlPackage and Fabric write (Aaron, 2026-11-05), so a repo
     # sqlsc starts and one SSMS starts look the same. The key is always written, so the
@@ -225,7 +310,16 @@ def init(
             f"{folder} already holds files in the `{found}` layout; `--layout {layout}` would not read them.",
         )
     chosen = layout or found or layout_mod.SCHEMA_LAYOUT
-    config_mod.write_new(path, folder=folder, target=target_name, target_entry=entry, filters=filters, layout=chosen)
+    config_mod.write_new(
+        path,
+        folder=folder,
+        target=target_name,
+        target_entry=entry,
+        filters=filters,
+        layout=chosen,
+        locks_target=locks_target,
+        locks_entry=locks_entry,
+    )
     use_layout(chosen)
     attributes = path.parent / ".gitattributes"
     if not attributes.exists():
@@ -235,6 +329,21 @@ def init(
     project = None
     if with_sqlproj:
         project, _ = _write_sqlproj(opts, config_mod.load(config_path=path), target_name, force=force)
+    init_warnings = _init_warnings(path, target_name, kind, locks_target)
+    # Last, so that everything init writes is on disk whatever git does: a missing git
+    # leaves a finished setup that only lacks its repository.
+    git_initialized, git_root = False, None
+    if git_init:
+        try:
+            git_initialized, git_root = git_ops.init_repo(path.parent)
+        except git_ops.GitError as exc:
+            missing = isinstance(exc.__cause__, FileNotFoundError)
+            fail(
+                opts,
+                "git",
+                f"{path} was written, but `git init` was not run in {path.parent}: {str(exc).rstrip('.')}. "
+                + ("Install Git, then run `git init` in that folder." if missing else "Nothing else was changed."),
+            )
     emit(
         opts,
         {
@@ -245,13 +354,175 @@ def init(
             "target": target_name,
             **filters,
             **({"sqlproj": project} if project else {}),
+            # Only with --git-init: without the flag the document is what it always was.
+            **({"git_initialized": git_initialized} if git_init else {}),
+            # Likewise: `locks_target` only when a checkout database was named, `warnings`
+            # only when there is something to warn about.
+            **({"locks_target": locks_target} if locks_target else {}),
+            **({"warnings": init_warnings} if init_warnings else {}),
         },
     )
     if not opts.as_json:
         console.print(f"[green]✓[/] Wrote {escape(str(path))}")
         if project:
             console.print(f"[green]✓[/] Wrote {escape(project)} (build it with `dotnet build`)")
+        if git_initialized:
+            console.print(
+                f"[green]✓[/] Made {escape(str(path.parent))} a Git repository (`git init`; nothing is committed)."
+            )
+        elif git_init:
+            console.print(
+                f"  {escape(str(path.parent))} is already inside a Git repository ({escape(str(git_root))}), "
+                "so `git init` was not run."
+            )
+        if locks_target:
+            console.print(
+                f"  Checkouts will be kept in the target [bold]{escape(locks_target)}[/]. Nothing was created "
+                "there: the first [bold]sqlsc checkout[/] creates the table, and needs the rights to."
+            )
         console.print(f"  Object scripts will live in [bold]{escape(folder)}/[/]. Next: [bold]sqlsc status[/]")
+        _print_warnings(init_warnings)
+
+
+def _locks_host(
+    opts: Opts,
+    working: str,
+    server: str | None,
+    database: str | None,
+    kind: str | None,
+    auth: str | None,
+    name: str | None,
+) -> tuple[str, dict[str, Any] | None]:
+    """The shared checkout database `init` was given with --locks-*, as (target name, its
+    sqlsc.yml entry); ("", None) when none was given. This only checks what was typed:
+    nothing is connected to, and no table is created (the first `sqlsc checkout` does that).
+    Runs before init writes anything, so a refusal leaves the folder as it was."""
+    options = (
+        ("--locks-server", server),
+        ("--locks-database", database),
+        ("--locks-kind", kind),
+        ("--locks-auth", auth),
+        ("--locks-name", name),
+    )
+    given = [flag for flag, value in options if value]
+    if not given:
+        return "", None
+    if not server or not database:
+        fail(
+            opts,
+            "config",
+            "A shared checkout database is named by --locks-server and --locks-database together "
+            f"(only {', '.join(given)} was given). Nothing was written.",
+        )
+    chosen = (name or DEFAULT_LOCKS_NAME).strip()
+    if chosen == working:
+        fail(
+            opts,
+            "config",
+            f"--locks-name '{chosen}' is the name of the working target. The checkout database is a second "
+            "target and never replaces it; give it another name. Nothing was written.",
+        )
+    kind = kind or DEFAULT_LOCKS_KIND
+    if not KINDS[kind]["tables"]:
+        able = ", ".join(able_kind for able_kind, caps in KINDS.items() if caps["tables"])
+        fail(
+            opts,
+            "config",
+            f"--locks-kind {kind} will not do: a {KINDS[kind]['label']} cannot hold the checkout table. "
+            f"Use one of: {able}. Nothing was written.",
+        )
+    entry: dict[str, Any] = {"kind": kind, "server": server, "database": database, "auth": auth}
+    try:
+        built = config_mod.build_target(chosen, entry)
+    except ConfigError as exc:
+        fail(opts, "config", f"{exc} Nothing was written.")
+        raise
+    if not auth and built.auth == "entra":
+        entry["auth"] = built.auth  # written down, as for the working target
+    return chosen, entry
+
+
+def _init_warnings(path: Path, target_name: str, kind: str | None, locks_target: str) -> list[str]:
+    """What `init` has to say about the setup it has just written. One thing today: a
+    working target that cannot hold the checkout table, with no checkout database named.
+    The setup is valid and status works, so this is a warning; but Commit will stop until
+    the team has one, and init is the moment to say so. Reads sqlsc.yml only."""
+    if locks_target:
+        return []
+    if not kind:  # the target is borrowed from coop's contract
+        try:
+            kind = config_mod.load(config_path=path).target(target_name, lookup=False).kind
+        except (ConfigError, ValueError):
+            return []
+    if KINDS[kind]["tables"]:
+        return []
+    return [
+        f"No checkout database is configured: a {KINDS[kind]['label']} cannot hold the checkout table. "
+        "`sqlsc status` and Refresh work, but Commit will be blocked until `locks: target:` in sqlsc.yml "
+        "names an Azure SQL, SQL Server or Fabric Warehouse target the whole team can reach "
+        "(see *Checkout and check-in* in the README)."
+    ]
+
+
+@main.command("sign-in")
+@click.option("--target", "-t", "target_name", help="Target to sign in for (default from sqlsc.yml).")
+@click.option(
+    "--timeout",
+    type=click.IntRange(min=1),
+    default=connect_mod.DEFAULT_SIGN_IN_TIMEOUT,
+    show_default=True,
+    help="Seconds to wait for the sign-in prompt to be completed.",
+)
+@click.option("--json", "json_here", is_flag=True, help="Print one JSON document (same as --json before the command).")
+@click.pass_obj
+def sign_in(opts: Opts, target_name: str | None, timeout: int, json_here: bool) -> None:
+    """Sign in to Azure for a target, and check that the sign-in really works.
+
+    Runs `az login` for the target's tenant and for Azure SQL, which opens the sign-in
+    prompt (a browser, or the Windows account picker), then takes a token the way
+    every other command does. It succeeds only when that token was acquired: a cached
+    account, or `az login` ending without an error, is not enough.
+
+    It opens no database and writes nothing: not sqlsc.yml, not the repo. The token
+    stays inside sqlsc and is never printed. It never signs anyone out.
+    """
+    opts.as_json = opts.as_json or json_here
+    cfg = _load_config(opts)
+    try:
+        target = cfg.target(target_name, lookup=False)
+    except ConfigError as exc:
+        fail(opts, "config", str(exc))
+        raise
+    waiting = (
+        nullcontext()
+        if opts.as_json
+        else err_console.status(f"Waiting for the Azure sign-in for '{target.name}' to be completed…")
+    )
+    try:
+        with waiting:
+            expires_on = connect_mod.sign_in(target, timeout=timeout, work_folders=[str(cfg.root)])
+    except ConfigError as exc:
+        fail(opts, "config", str(exc))
+        raise
+    except ConnectError as exc:
+        fail_connect(opts, exc)
+        raise
+    expires = datetime.fromtimestamp(expires_on, timezone.utc)
+    emit(
+        opts,
+        {
+            "target": target.name,
+            "tenant_id": target.tenant_id or None,
+            "verified": True,
+            "expires_on": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+    )
+    if not opts.as_json:
+        tenant = f" (tenant {escape(target.tenant_id)})" if target.tenant_id else ""
+        console.print(
+            f"[green]✓[/] Signed in to Azure for '{escape(target.name)}'{tenant}; a token for Azure SQL was "
+            f"acquired, good until {expires:%Y-%m-%d %H:%M} UTC."
+        )
 
 
 @main.command()
@@ -305,18 +576,35 @@ def _write_sqlproj(
     return rel, details
 
 
-@main.command()
+def _safe_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    return {key: scrub_secrets(value) if isinstance(value, str) else value for key, value in fields.items()}
+
+
+@main.group(invoke_without_command=True)
+@click.option("--local", is_flag=True, help="Skip Fabric lookups when inspecting a folder.")
 @click.pass_obj
-def targets(opts: Opts) -> None:
+def targets(opts: Opts, local: bool) -> None:
     """List the databases this repo can talk to."""
-    cfg = _load_config(opts)
+    if click.get_current_context().invoked_subcommand:
+        return
+    if local:
+        try:
+            cfg = config_mod.load(config_path=opts.config_path)
+        except (ConfigError, OSError, ValueError, RecursionError):
+            fail(opts, "config", "Cannot read the local configuration. Check sqlsc.yml and the coop contract.")
+            return
+    else:
+        cfg = _load_config(opts)
     rows: list[dict[str, Any]] = []
     for name in cfg.target_names():
         try:
-            rows.append({**cfg.target(name).summary(), "default": name == cfg.default_target, "problem": None})
+            rows.append(
+                {**cfg.target(name, lookup=not local).summary(), "default": name == cfg.default_target, "problem": None}
+            )
         except ConfigError as exc:
             rows.append({"name": name, "default": name == cfg.default_target, "problem": str(exc)})
-    emit(opts, {"command": "targets", "config": str(cfg.path), "targets": rows})
+    rows = [_safe_fields(row) for row in rows]
+    emit(opts, {"command": "targets", "config": scrub_secrets(str(cfg.path)), "targets": rows})
     if opts.as_json:
         return
     if not rows:
@@ -332,6 +620,91 @@ def targets(opts: Opts) -> None:
         else:
             table.add_row(mark, row["name"], KINDS[row["kind"]]["label"], row["server"], row["database"], row["auth"])
     console.print(table)
+
+
+@targets.command("add")
+@click.argument("name")
+@click.option("--kind", required=True)
+@click.option("--server", required=True)
+@click.option("--database", required=True)
+@click.option("--auth")
+@click.option("--user")
+@click.option("--trust-server-certificate", is_flag=True)
+@click.option("--json", "as_json", is_flag=True)
+@click.option("--write", is_flag=True, help="Apply the insertion after checking it.")
+@click.option("--preview-locks", is_flag=True, hidden=True)
+@click.option("--if-unchanged", hidden=True)
+@click.pass_obj
+def targets_add(
+    opts: Opts, name: str, as_json: bool, write: bool, preview_locks: bool, if_unchanged: str | None, **values: Any
+) -> None:
+    """Propose a new target in sqlsc.yml. Never replace a target."""
+    opts.as_json |= as_json
+    _edit_config(opts, name, write, if_unchanged, values, preview_locks)
+
+
+def _edit_config(
+    opts: Opts,
+    name: str,
+    write: bool,
+    if_unchanged: str | None,
+    values: dict[str, Any] | None = None,
+    preview_locks: bool = False,
+) -> None:
+    result: dict[str, Any] = {"written": False}
+    problem = ""
+    try:
+        path = opts.config_path or config_mod.find_config()
+        if path is None or not path.is_file():
+            raise ConfigError("No configuration file found. Choose an existing sqlsc.yml.")
+        if preview_locks and write:
+            raise ConfigError("The combined checkout preview cannot write files.")
+        original = path.read_bytes()
+        revision = config_edit.fingerprint(original)
+        if if_unchanged is not None and if_unchanged != revision:
+            raise ConfigError("The file changed. Review a fresh proposal.")
+        config_edit.validate_text(name)
+        entry = config_edit.new_entry(name, **values) if values is not None else None
+        edit = config_edit.propose(path, original, name, entry)
+        result.update(edit.fields(), revision=revision, config=scrub_secrets(str(path)))
+        problem = edit.problem
+        # set-target needs an existing target. Preview its actual insertion against the
+        # first candidate in memory, without ever relaxing that rule on disk.
+        if preview_locks and not problem:
+            follow = config_edit.propose(path, edit.candidate, name, None)
+            result["checkout"] = {**follow.fields(), "revision": config_edit.fingerprint(edit.candidate)}
+            problem = follow.problem
+        if write and not problem and edit.text:
+            config_edit.replace(path, original, edit)
+            result["written"] = True
+    except ConfigError as exc:
+        problem = (
+            scrub_secrets(str(exc))
+            if not isinstance(exc.__cause__, yaml.YAMLError)
+            else "Invalid YAML in configuration."
+        )
+    except OSError:
+        problem = "Cannot read or replace the configuration file. Check the path and permissions."
+    except (yaml.YAMLError, ValueError, TypeError, AttributeError, RecursionError, OverflowError):
+        # Parser diagnostics may include arbitrary lines from the old file.
+        problem = "Invalid YAML or unsupported settings in the configuration file. Use UTF-8 and a mapping."
+    if problem:
+        result.update(ok=False, error={"kind": "config", "message": problem})
+    if opts.as_json:
+        emit(opts, result)
+    else:
+        if problem:
+            click.echo(problem, err=True)
+        for part in (result, result.get("checkout", {})):
+            if "proposal" in part:
+                if part["proposal"]:
+                    click.echo(f"{result['config']}, line {part['line']}:")
+                    click.echo(part["proposal"].encode("utf-8"), nl=False)
+                else:
+                    click.echo("locks.target is already set to this target.")
+        click.echo("Written." if result["written"] else "Nothing was written.")
+    if problem:
+        sys.exit(2)
 
 
 # --- status / diff / script -------------------------------------------------------
@@ -407,6 +780,8 @@ def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | 
                 for c in changes
             ],
             "locks": [{**lock.to_json(), "mine": _same_user(lock.locked_by, who)} for lock in held.values()],
+            # Whether the checkouts could be read, and why not when they could not (see _peek_locks).
+            "checkouts": state.checkouts,
             "migrations": {
                 "pending": [m.to_json() for m in pending],
                 "edited": [m.to_json() for m in migrations_mod.edited(state.migrations, state.applied)],
@@ -1020,7 +1395,7 @@ def run_update(
                 finally:
                     conn.close()
         except (ConfigError, ConnectError) as exc:
-            fail(opts, "connect", str(exc))
+            fail_connect(opts, exc)
             raise
         remaining = _filter(compare(after, state.folder, state.sync, held=set(state.unread)), objects)
         state.sync.save()
@@ -1035,7 +1410,7 @@ def run_update(
             finally:
                 conn.close()
         except (ConfigError, ConnectError) as exc:
-            fail(opts, "connect", str(exc))
+            fail_connect(opts, exc)
             raise
         recorded = not result.failed
 
@@ -1147,7 +1522,7 @@ def _run_before_migrations(opts: Opts, state: State, plan: Plan):
             finally:
                 conn.close()
     except (ConfigError, ConnectError) as exc:
-        fail(opts, "connect", str(exc))
+        fail_connect(opts, exc)
         raise
     return result
 
@@ -1365,7 +1740,7 @@ def checkin(
         sys.exit(1)
 
 
-@main.command("locks")
+@main.group("locks", invoke_without_command=True)
 @click.option("--target", "-t", "target_name", help="Database being worked on (default from sqlsc.yml).")
 @click.option("--mine", is_flag=True, help="Only your own checkouts.")
 @click.option("--all-repos", is_flag=True, help="Checkouts for every repo that shares this lock table.")
@@ -1373,6 +1748,8 @@ def checkin(
 @click.pass_obj
 def list_locks(opts: Opts, target_name: str | None, mine: bool, all_repos: bool, as_user: str | None) -> None:
     """List who has which objects checked out."""
+    if click.get_current_context().invoked_subcommand:
+        return
     cfg = _load_config(opts)
     target = _target(opts, cfg, target_name)
     with _lock_session(opts, cfg, target, as_user) as session:
@@ -1399,6 +1776,18 @@ def list_locks(opts: Opts, target_name: str | None, mine: bool, all_repos: bool,
         ]
         table.add_row(*cells, *((escape(lock.repo),) if all_repos else ()))
     console.print(table)
+
+
+@list_locks.command("set-target")
+@click.argument("name")
+@click.option("--json", "as_json", is_flag=True)
+@click.option("--write", is_flag=True, help="Apply the insertion after checking it.")
+@click.option("--if-unchanged", hidden=True)
+@click.pass_obj
+def locks_set_target(opts: Opts, name: str, as_json: bool, write: bool, if_unchanged: str | None) -> None:
+    """Propose using an existing target for checkouts."""
+    opts.as_json |= as_json
+    _edit_config(opts, name, write, if_unchanged)
 
 
 @main.command()
@@ -1466,7 +1855,7 @@ def guard(opts: Opts, action: str, target_name: str | None) -> None:
     try:
         conn = open_connection(target)
     except (ConfigError, ConnectError) as exc:
-        fail(opts, "connect", str(exc))
+        fail_connect(opts, exc)
         raise
     try:
         cur = conn.cursor()
@@ -1533,7 +1922,7 @@ class _LockSessionContext:
         try:
             self.conn = open_connection(target)
         except (ConfigError, ConnectError) as exc:
-            fail(opts, "connect", str(exc))
+            fail_connect(opts, exc)
             raise
         store = LockStore(self.conn, transactional=target.kind in locks.TRANSACTIONAL_KINDS)
         return LockSession(
@@ -1574,12 +1963,15 @@ def _peek_locks(state: State, as_user: str | None) -> tuple[dict[ObjectKey, Lock
     has anything checked out" (#44), so it stops unless --force."""
     cfg = state.config
     who = locks.current_user(cfg.root, as_user)
+    target = None
     try:
         target = cfg.target(cfg.lock_target) if cfg.lock_target else state.target
         locks.check_lock_target(target, configured=bool(cfg.lock_target))
     except (ConfigError, LockError) as exc:
-        problem = f"Checkouts could not be read: {exc}"
+        problem = scrub_secrets(f"Checkouts could not be read: {exc}")
         state.warnings.append(problem)
+        state.checkouts = _checkouts(CHECKOUTS_NOT_CONFIGURED, cfg.lock_target or None, str(exc))
+        _checkout_settings(state.checkouts, cfg, target if cfg.lock_target else None)
         return {}, who, problem
     try:
         conn = open_connection(target)
@@ -1588,10 +1980,62 @@ def _peek_locks(state: State, as_user: str | None) -> tuple[dict[ObjectKey, Lock
         finally:
             conn.close()
     except Exception as exc:  # connect or query failure
-        problem = f"Checkouts could not be read from '{target.name}': {_first_error_line(exc)}"
+        problem = scrub_secrets(f"Checkouts could not be read from '{target.name}': {_first_error_line(exc)}")
         state.warnings.append(problem)
+        state.checkouts = _checkouts_failure(target.name, exc)
+        _checkout_settings(state.checkouts, cfg, target)
         return {}, who, problem
+    state.checkouts = _checkouts(CHECKOUTS_OK, target.name)
+    _checkout_settings(state.checkouts, cfg, target)
     return {lock.key: lock for lock in rows}, who, None
+
+
+# The `state` of status's `checkouts` object: why the checkouts are known, or are not.
+CHECKOUTS_OK = "ok"  # read (a lock table that does not exist yet reads as no checkouts)
+CHECKOUTS_NOT_CONFIGURED = "not_configured"  # nowhere to keep them: sqlsc.yml has to name a checkout database
+CHECKOUTS_UNREACHABLE = "unreachable"  # the checkout database could not be connected to or read
+CHECKOUTS_ACCESS_DENIED = "access_denied"  # it answered, and refused the login or the read
+CHECKOUTS_SIGN_IN_REQUIRED = "sign_in_required"  # Azure wants a fresh sign-in for it
+_READ_DENIED = ("permission was denied", "(229)", "(916)")  # SELECT denied; not allowed into the database
+
+
+def _checkout_settings(info: dict[str, Any], cfg: config_mod.Config, target: config_mod.Target | None) -> None:
+    # An effective lock_target can be the working target without any explicit locks.target.
+    info["configured"] = bool(cfg.lock_target)
+    if target is not None:
+        info.update(kind=target.kind, server=scrub_secrets(target.server), database=scrub_secrets(target.database))
+
+
+def _checkouts(state: str, lock_target: str | None, message: str | None = None, code: str = "") -> dict[str, Any]:
+    """status's `checkouts` object. `lock_target` is the target the checkouts are (to be)
+    read from, None when sqlsc.yml names none and the working target cannot hold them.
+    `code` (an Entra error code) is there only when one is known."""
+    found: dict[str, Any] = {
+        "state": state,
+        "lock_target": scrub_secrets(lock_target) if lock_target else None,
+        "message": scrub_secrets(message) if message else None,
+    }
+    if code:
+        found["code"] = code
+    return found
+
+
+def _checkouts_failure(lock_target: str, exc: Exception) -> dict[str, Any]:
+    """`checkouts` for a checkout database that is configured and did not answer. The state
+    follows the error kind the connection gave (see connect.py), so that it agrees with
+    what the same failure is called when it stops a command: `sign_in_required` as it is,
+    `database_access_denied` as `access_denied`, anything else as `unreachable`. A read the
+    database refused after connecting (SELECT denied on the lock table) is `access_denied` too."""
+    kind = exc.kind if isinstance(exc, ConnectError) else ""
+    code = exc.code if isinstance(exc, ConnectError) else ""
+    refused = not isinstance(exc, (ConnectError, ConfigError)) and any(sign in str(exc) for sign in _READ_DENIED)
+    if kind == connect_mod.SIGN_IN_REQUIRED:
+        state = CHECKOUTS_SIGN_IN_REQUIRED
+    elif kind == connect_mod.DATABASE_ACCESS_DENIED or refused:
+        state = CHECKOUTS_ACCESS_DENIED
+    else:
+        state = CHECKOUTS_UNREACHABLE
+    return _checkouts(state, lock_target, _first_error_line(exc), code)
 
 
 def _resolve(
@@ -1615,7 +2059,7 @@ def _resolve(
         try:
             conn = open_connection(target)
         except (ConfigError, ConnectError) as exc:
-            fail(opts, "connect", str(exc))
+            fail_connect(opts, exc)
             raise
         try:
             for name in missing:
@@ -1737,6 +2181,9 @@ class State:
     # Empty when the comparison is complete. Says nothing about the changes found.
     incomplete: list[dict[str, Any]] = field(default_factory=list)
     push_error: str | None = None
+    # status's `checkouts` object: whether the checkouts could be read and, when not, why
+    # (see _peek_locks, which sets it). None until they have been looked at.
+    checkouts: dict[str, Any] | None = None
     setup_files: list[str] = field(default_factory=list)  # sqlsc.yml and friends, taken along by a commit
     # Files laid out schema first (`dbo/Tables/Customer.sql`: SSMS's Create Project from
     # Database, SqlPackage), which sqlsc does not read. status warns; every command that
@@ -1764,7 +2211,11 @@ class State:
         return self.config.scripts_dir
 
     def header(self) -> dict[str, Any]:
-        return {"target": self.target.summary(), "folder": str(self.scripts_dir), "layout": layout_mod.active_layout()}
+        return {
+            "target": _safe_fields(self.target.summary()),
+            "folder": scrub_secrets(str(self.scripts_dir)),
+            "layout": layout_mod.active_layout(),
+        }
 
     def changes(self) -> list[Change]:
         """The differences, with the side that moved; also brings the sync record up to date."""
@@ -1874,7 +2325,7 @@ def _read_state(opts: Opts, target_name: str | None, *, files: dict[str, str] | 
         fail(opts, "config", str(exc))
         raise
     except ConnectError as exc:
-        fail(opts, "connect", str(exc))
+        fail_connect(opts, exc)
         raise
     except Exception as exc:  # a catalog query the platform refused outright
         fail(opts, "read", f"Reading {target.label} '{target.name}' failed: {exc}")
@@ -2411,8 +2862,8 @@ def _filter(changes: list[Change], objects: tuple[str, ...]) -> list[Change]:
 def _print_header(state: State) -> None:
     t = state.target
     console.print(
-        f"[bold]{escape(t.label)}[/] {escape(t.server)} / {escape(t.database)}  "
-        f"[dim]({escape(t.name)}) ↔ {escape(str(state.scripts_dir))}[/]"
+        f"[bold]{escape(t.label)}[/] {escape(scrub_secrets(t.server))} / {escape(scrub_secrets(t.database))}  "
+        f"[dim]({escape(scrub_secrets(t.name))}) ↔ {escape(scrub_secrets(str(state.scripts_dir)))}[/]"
     )
 
 

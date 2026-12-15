@@ -30,6 +30,9 @@
       <RowDefinition Height="*" />
       <RowDefinition Height="Auto" />
       <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
     </Grid.RowDefinitions>
     <Grid.ColumnDefinitions>
       <ColumnDefinition Width="Auto" />
@@ -41,6 +44,7 @@
     <ComboBox x:Name="RepoBox" Grid.Row="0" Grid.Column="1" Margin="0,0,6,6" SelectionChanged="OnRepoChanged"
               ToolTip="The sqlsc.yml of the repo this database is kept in" />
     <StackPanel Grid.Row="0" Grid.Column="2" Orientation="Horizontal" Margin="0,0,0,6">
+      <Button x:Name="SettingsButton" Content="Repo settings..." Click="OnSettings" Visibility="Collapsed" />
       <Button Content="Open…" Click="OnOpenRepo" ToolTip="Pick a repo's sqlsc.yml" />
       <Button x:Name="LocateButton" Content="Find sqlsc…" Click="OnLocateSqlsc" Visibility="Collapsed"
               ToolTip="sqlsc is not on PATH; point to sqlsc.exe" Margin="0" />
@@ -118,9 +122,32 @@
       </TabItem>
     </TabControl>
 
-    <TextBlock x:Name="StatusText" Grid.Row="3" Grid.ColumnSpan="3" Margin="0,6,0,0" TextWrapping="Wrap"
+    <!-- Shown after a Refresh when sqlsc says the checkouts could not be read (status's `checkouts`):
+         why, before anyone tries to Commit. It only tells; sqlsc alone decides whether a commit is allowed. -->
+    <Border x:Name="CheckoutsPanel" Grid.Row="3" Grid.ColumnSpan="3" Visibility="Collapsed" Margin="0,6,0,0"
+            Padding="6" BorderThickness="1"
+            BorderBrush="{DynamicResource {x:Static vsshell:VsBrushes.WindowTextKey}}">
+      <StackPanel>
+        <ScrollViewer MaxHeight="140" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <TextBlock x:Name="CheckoutsText" TextWrapping="Wrap" />
+        </ScrollViewer>
+        <Button x:Name="CopyExampleButton" Content="Copy example" Click="OnCopyCheckoutsExample" Visibility="Collapsed"
+                HorizontalAlignment="Left" Margin="0,6,0,0"
+                ToolTip="Copies the lines sqlsc.yml needs for a shared checkout database, with placeholders to fill in. The add-in does not change the file" />
+      </StackPanel>
+    </Border>
+    <TextBlock x:Name="StatusText" Grid.Row="4" Grid.ColumnSpan="3" Margin="0,6,0,0" TextWrapping="Wrap"
                Text="Open a repo's sqlsc.yml to start." />
-    <TextBlock x:Name="SqlscText" Grid.Row="4" Grid.ColumnSpan="3" Margin="0,4,0,0" TextWrapping="Wrap" Opacity="0.7"
+    <!-- Shown only when sqlsc answered sign_in_required; the status line above says for which database. -->
+    <Button x:Name="SignInButton" Grid.Row="5" Grid.ColumnSpan="3" Content="Sign in to Azure" Click="OnSignIn"
+            Visibility="Collapsed" HorizontalAlignment="Left" Margin="0,6,0,0"
+            ToolTip="Opens the Azure sign-in prompt for this database (sqlsc sign-in) and checks that the sign-in worked" />
+    <!-- Shown while no repo is open: sets a folder up for a database (sqlsc init), the same dialog
+         as "Initialize SQL Source Control..." on a database in Object Explorer. -->
+    <Button x:Name="InitButton" Grid.Row="6" Grid.ColumnSpan="3" Content="Initialize SQL Source Control…"
+            Click="OnInitialize" Visibility="Collapsed" HorizontalAlignment="Left" Margin="0,6,0,0"
+            ToolTip="Link a local folder to a database: writes sqlsc.yml there (sqlsc init). Nothing is changed in the database" />
+    <TextBlock x:Name="SqlscText" Grid.Row="7" Grid.ColumnSpan="3" Margin="0,4,0,0" TextWrapping="Wrap" Opacity="0.7"
                Text="" ToolTip="Which sqlsc command line this window runs, and its version" />
   </Grid>
 </UserControl>

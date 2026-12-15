@@ -43,6 +43,45 @@ Needs Python 3.10 to 3.13 and the ODBC Driver 18 for SQL Server
 
 ## Quick start
 
+### Set up a folder in SSMS
+
+In SSMS 22, right-click a user database in Object Explorer and choose
+**Initialize SQL Source Control...**. If the entry is missing, open **Tools >
+SQL Source Control** and use **Initialize SQL Source Control…** while no repo
+is open. The menu depends on SSMS internals and can disappear after an update.
+The [window button](ssms/README.md#setting-up-a-new-database) works wherever
+the add-in loads.
+
+Confirm the server, database, target name and kind. The menu fills in the
+server and database for you. The button lets you type them. Only a host ending
+in `.database.windows.net` preselects Azure SQL. Choose the repo folder with
+**Browse…**. For Synapse serverless or a Fabric Lakehouse SQL endpoint, you
+can also enter a [shared checkout database](#a-shared-checkout-database).
+
+Review the command and click **Initialize**. For Azure SQL with **Create a Git
+repo here** checked, the dialog runs the following command.
+
+```powershell
+sqlsc --json --config "<folder>\sqlsc.yml" init --target dev --kind azure_sql --server "<server>.database.windows.net" --database "<database>" --auth entra --git-init
+```
+
+Replace the placeholders with your values. `sqlsc init --git-init` writes the
+local setup files first and runs `git init` only if the folder is outside a Git
+repository. It creates no commit or remote. If Git is missing, `sqlsc.yml` is
+already on disk. Install Git and run `git init` in that folder. Omit
+`--git-init` to leave Git alone.
+
+Initialize makes no database connection. The add-in opens `sqlsc.yml` and
+runs **Refresh** afterward. If the folder already has `sqlsc.yml`, choose
+**Open it** to open and refresh the existing setup. When the server and
+database are known and absent from the local target list, you can also choose
+**Add this database as a new target...**. Check the suggested name and kind.
+Review the proposed YAML, file and line, then select **Add to sqlsc.yml**.
+If sqlsc refuses an automatic edit, **Copy** gives you the proposed text to
+merge by hand. See [Changing an existing sqlsc.yml](#changing-an-existing-sqlscyml).
+
+### Start from a terminal
+
 ```powershell
 cd my-sql-repo
 sqlsc init --kind azure_sql --server myserver.database.windows.net --database Sales
@@ -60,14 +99,37 @@ save is not a change in git); the first `commit` commits them (and `.gitignore`)
 with the objects. Inside a repo that has coop's `.coop/project.yml`, `sqlsc init` with no
 options uses the contract's `sql_targets` (dev, test, prod) as they are.
 
+In a new repo the scripts folder is named after the database: the example above
+puts the objects in `Sales/` and writes `folder: Sales` in `sqlsc.yml`. Characters
+a folder name cannot have are dropped, and a database with no usable name gets
+`database`. `--folder NAME` picks any other folder. A repo that already has its
+scripts keeps them where they are: `init` stays with a `database` folder that
+holds scripts, and an `sqlsc.yml` with no `folder:` line still means `database`.
+
+sqlsc never renames the folder of an existing repo. To do it by hand, move the
+folder with git and name it in `sqlsc.yml`, in one commit:
+
+```powershell
+git mv database Sales
+# in sqlsc.yml, set:   folder: Sales
+git add sqlsc.yml
+git commit -m "Rename the scripts folder to Sales"
+sqlsc status          # should show what it showed before the rename
+```
+
+Everyone else pulls that commit before their next `sqlsc` command, and a build
+or pipeline that names the old path needs the new one. This procedure follows
+from how sqlsc reads the folder; it has not been tested against a live database,
+so compare `sqlsc status` before and after.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `sqlsc init` | Links the repo to a database by writing `sqlsc.yml`; `--schema NAME` and `--exclude-schema NAME` (each repeatable) write the schema filter (see *Schemas*); `--layout schema\|type` picks the file layout (see *Repo layout*; default: what the folder already holds, `schema` for an empty one); `--sqlproj` also writes the SQL project (see *Compile check*) |
+| `sqlsc init` | Links the repo to a database by writing `sqlsc.yml`; `--schema NAME` and `--exclude-schema NAME` (each repeatable) write the schema filter (see *Schemas*); `--layout schema\|type` picks the file layout (see *Repo layout*; default: what the folder already holds, `schema` for an empty one); `--folder NAME` picks the scripts folder (default: the database's name for a new repo); `--sqlproj` also writes the SQL project (see *Compile check*); `--git-init` also runs `git init` in the folder when it is not inside a Git repository yet (no commit, no remote, no settings; with `--json` the answer then has `git_initialized`); `--locks-server HOST --locks-database NAME` also write a shared checkout database as a second target (see *A shared checkout database*), with `--locks-kind` (default `azure_sql`), `--locks-auth` and `--locks-name` (default `checkout-locks`) |
 | `sqlsc sqlproj` | Writes a SQL project over the scripts folder so `dotnet build` compiles the repo (see *Compile check*); `--name`, `--force` |
 | `sqlsc targets` | Lists the databases the repo can talk to |
-| `sqlsc status` | Lists objects that are new, changed or deleted in the database compared with the repo, plus object files written but not committed yet (from `script`, `data add` or an applied edit), which side changed (see *Which side changed*) and who has each checked out (`mine` in `--json`); `--exit-code` exits 1 when anything differs, and 3 when the comparison was incomplete, whether or not anything differs (see *Drift and permissions*) |
+| `sqlsc status` | Lists objects that are new, changed or deleted in the database compared with the repo, plus object files written but not committed yet (from `script`, `data add` or an applied edit), which side changed (see *Which side changed*) and who has each checked out (`mine` in `--json`); `--exit-code` exits 1 when anything differs, and 3 when the comparison was incomplete, whether or not anything differs (see *Drift and permissions*); in `--json`, `checkouts` says whether the checkouts could be read and, when not, why (see *A shared checkout database*) |
 | `sqlsc diff [objects…]` | Shows the text differences, for everything or the objects named (`dbo.Customer`, `Customer`) |
 | `sqlsc script [objects…]` | Writes new and changed objects into the repo and removes files for dropped ones; with no objects named, leaves a file when the sync record shows the repo side changed since the last sync (a hand edit, a teammate's file) and, while there is no sync record yet (a fresh clone), leaves every file that differs, each time saying why (name the object, or pass `--force`, to write it); `--dry-run` shows what it would do |
 | `sqlsc commit [objects…] -m "…"` | Does what `script` does (except that, with no sync record yet, it still writes the database's version of a file that differs; run `sqlsc status` first on a fresh clone), then commits exactly those files (nothing else you have staged), plus object files that already match the database but are not committed yet (from `script`, `data add`, or an edit applied with `get-latest`) and `sqlsc.yml`, `.gitattributes`, `.gitignore` and the scripts folder's `.editorconfig` while they are new or changed; objects the repo changed since your last sync are left for `get-latest` unless `--force`; `--push` pushes the branch; `--prepared-by TEXT` (or an `<agent>:<person>` `--as` name) adds a `Prepared-by:` trailer naming the agent that prepared the change (see *Who prepared a change*). It fast-forwards the branch onto its upstream first and stops on a detached HEAD, a merge in progress, unresolved conflicts or a missing git identity (see *Working as a team*); `--no-pull` skips the pull |
@@ -83,11 +145,22 @@ options uses the contract's `sql_targets` (dev, test, prod) as they are.
 | `sqlsc deploy` | Releases a commit (`--ref`, default `HEAD`) to a database; `--output FILE` writes the script for review, `--confirm NAME` is needed for a protected target |
 | `sqlsc history` | Lists the releases `deploy` has made to a database |
 | `sqlsc migrations` | Lists the hand-written migration scripts and which a database has run (see *Migration scripts*); `migrations add NAME` starts a new one |
+| `sqlsc sign-in` | Signs in to Azure for a target (`az login` for its tenant and for Azure SQL) and checks that a token can really be acquired; for when a command answers `sign_in_required`. Opens no database and writes nothing; `--timeout SECONDS` (default 300) is how long it waits for the prompt |
 
 Global options: `--json` prints one JSON document (`{"ok": true, …}`, or
 `{"ok": false, "error": {"kind", "message"}}` with exit code 2), `--config PATH`
 uses a specific `sqlsc.yml`, and `-t/--target NAME` picks a target per command.
 No command ever prompts.
+
+When a database cannot be opened, the error's `kind` says why: `sign_in_required`
+(Azure wants a fresh sign-in), `azure_cli_unavailable` (the Azure CLI is not
+installed), `database_access_denied` (signed in, but the account cannot open the
+database) or `connect` (anything else). Such an error also carries the `target`,
+the Entra error `code` (for example `AADSTS70043`) when Azure gave one, and
+`"action": "sign_in"` when signing in is what fixes it. `sqlsc sign-in` is the
+command that does: it is the only one that ever opens a sign-in prompt, and it
+reports `sign_in_cancelled` when the prompt was closed, interrupted or not
+finished in time (`"code": "timeout"`). See *Signing in to Azure*.
 
 You are your git `user.email` for checkouts. `--as NAME` (or the `SQLSC_USER`
 environment variable) overrides it, for an agent or a shared machine.
@@ -106,7 +179,8 @@ environment variable) overrides it, for an agent or a shared machine.
 `sqlsc.yml`:
 
 ```yaml
-folder: database          # object scripts, relative to this file
+folder: Sales             # object scripts, relative to this file; init names it after the
+                          # database, and without this line it is `database`
 layout: schema            # schema (dbo/Tables/Customer.sql, what SSMS writes; init's default)
                           # or type (Tables/dbo.Customer.sql); see Repo layout
 target: dev               # used when a command names none
@@ -133,6 +207,15 @@ Entra sign-in uses `azure-identity`: `az login`, a service principal in the
 environment (`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_SECRET`) or a
 managed identity. Set `tenant_id` on a target to pin a tenant.
 
+`auth: entra` (the Azure CLI's sign-in) is the default for Azure SQL, and the
+one to use there; `sqlsc init` writes it into `sqlsc.yml` for a new Azure SQL,
+Fabric or Synapse target. `auth: entra-interactive` makes the ODBC driver open its own
+sign-in window instead, so it needs a person in front of that window: it works
+from a terminal, and fails when sqlsc runs in the background (under the SSMS
+add-in, in CI), where no window can appear. `user:` is optional for it (the
+account the window offers, for example `ada@example.com`). When such a login
+fails, the error says to use `auth: entra` and `sqlsc sign-in` instead.
+
 When the repo (or a parent folder) has coop's `.coop/project.yml`, its
 `sql_targets` entries are targets too, and its `default_environment` is the
 default. An entry in `sqlsc.yml` with the same name is laid over the coop entry
@@ -143,6 +226,104 @@ host from the Fabric API, signed in the same way, with the contract's
 (`<display name>-<item id>`), which is not its display name. Add `server:` (and,
 for a SQL database, `database:`) in `sqlsc.yml` to skip the lookup. The Fabric system schemas
 `queryinsights` and `_rsc` are never scripted.
+
+## Changing an existing sqlsc.yml
+
+Review a new target from the repo folder. Replace the placeholders first.
+
+```powershell
+sqlsc targets add extra --kind azure_sql --server "<server>.database.windows.net" --database "<database>"
+sqlsc targets add extra --kind azure_sql --server "<server>.database.windows.net" --database "<database>" --write
+```
+
+The first command prints the insertion line and the exact YAML to add. With
+`--json`, read `line`, `proposal` and `written`. Only the second command writes.
+The default sign-in follows the kind, as in `init`. For `targets add`, supply
+`--user` with `--auth sql` or `--auth entra-interactive`. Use `--auth entra`
+for Azure CLI sign-in. Adding a target leaves the default target alone.
+
+To use an existing table-capable target for team checkouts, review and then apply
+the change to `locks.target`. Use an approved shared database everyone can reach.
+
+```powershell
+sqlsc locks set-target extra
+sqlsc locks set-target extra --write
+```
+
+Neither command connects, creates a database or table, or commits. They refuse
+duplicate target names and never replace a different checkout target. Repeating
+the same checkout setting makes no change. There is no force option.
+
+Use a UTF-8 file with a top-level `targets:` block and, if present, a simple
+`locks:` block. An empty `targets:` uses two spaces. For flow mappings such as
+`targets: {}`, anchors, aliases or uncertain indentation, review the refusal
+and merge the proposed lines by hand. Invalid or unreadable files must be
+fixed first. sqlsc preserves the existing bytes, including comments, quotes,
+line endings and any UTF-8 BOM. It parses the result, checks that only the
+requested settings changed, loads it as a configuration and replaces the file
+atomically. Review again if someone edits the file in the meantime.
+
+## Signing in to Azure
+
+A target with `auth: entra` uses the sign-in the Azure CLI holds. Every command
+takes a token from it in the background and never prompts, so a refresh in the
+SSMS add-in, an agent's run and a CI job behave the same. When that sign-in has
+expired (a Conditional Access sign-in frequency rule, a revoked session, MFA
+that has to be answered again), the command stops with a `sign_in_required`
+error instead of a generic connection failure, and nothing is changed.
+
+Sign in again with:
+
+```powershell
+sqlsc sign-in --target dev
+```
+
+It runs `az login` for the target's `tenant_id` (when it has one) and for Azure
+SQL, which opens the sign-in prompt: a browser, or the Windows account picker.
+Then it takes a token exactly the way every other command does, and only that
+counts as success. A cached account, or `az login` ending without an error, is
+not enough. After it succeeds, run the command you wanted again.
+
+- The token never leaves sqlsc. It is handed to the database driver and nowhere
+  else: it is not printed, not logged, not returned in `--json`, not passed to
+  the SSMS add-in and not written to `sqlsc.yml`. `sign-in --json` answers with
+  the target, the tenant, `"verified": true` and when the token expires.
+- `sign-in` opens no database and writes nothing in the repo. It never signs
+  anyone out and never clears the Azure CLI's accounts.
+- It waits 300 seconds for the prompt (`--timeout SECONDS` changes that). On a
+  timeout or Ctrl-C (and on SIGTERM where the system has it) it ends `az`
+  together with whatever `az` started, and leaves the Azure CLI's sign-ins as
+  they were. The SSMS add-in's Cancel ends `sqlsc` and that `az` itself.
+- The Azure CLI is looked for on `PATH` only, never in the current folder or
+  the repo.
+- It is for targets that sign in to Azure; for a target with `auth: sql` or
+  `auth: windows` it stops with a `config` error.
+
+What each error `kind` means when a database cannot be opened:
+
+| `kind` | What happened | What to do |
+| --- | --- | --- |
+| `sign_in_required` | Azure wants a fresh interactive sign-in: the saved one expired or was revoked, MFA is needed, or nobody has signed in yet | `sqlsc sign-in --target NAME`, then run the command again |
+| `sign_in_cancelled` | Only from `sqlsc sign-in`: the prompt was closed or declined, the command was interrupted, or it was not finished in time (`"code": "timeout"`) | Nothing was changed; run `sqlsc sign-in` again when you can finish it |
+| `azure_cli_unavailable` | The Azure CLI (`az`), which holds the sign-in, is not installed or not on `PATH` | Install it (on Windows: `winget install --id Microsoft.AzureCLI -e`), open a new terminal, then `sqlsc sign-in` |
+| `database_access_denied` | The sign-in worked, but the account cannot open the database (no access, or the wrong database name) | Ask the database's owner for access; signing in again does not help |
+| `connect` | Anything else: the server does not answer, a firewall rule, a wrong password, or a sign-in that a policy blocks outright (a device that is not compliant, a tenant that was not found) | Read the message; it says what to check |
+
+With `--json` the error carries the same facts for a program:
+`{"ok": false, "error": {"kind": "sign_in_required", "message": …, "code": "AADSTS70043", "target": "dev", "action": "sign_in"}}`.
+`code` is the Entra error code when Azure gave one, `target` the target's name,
+and `action` is `sign_in` when signing in is what fixes it; a field that is not
+known is left out. The message keeps what the Azure CLI said, with Microsoft's
+trace and correlation ids for a support request, and never a token. The exit
+code is 2, as for every problem the user has to fix.
+
+`auth: entra` is the default for Azure SQL, Fabric and Synapse targets, and the
+mode `sqlsc sign-in` is for. `auth: entra-interactive` leaves the sign-in to the
+ODBC driver's own window, which the Azure CLI's sign-in does not feed and which
+cannot open when sqlsc runs in the background (see *Targets*).
+
+In the SSMS add-in a `sign_in_required` answer shows a **Sign in to Azure**
+button that runs this command (see `ssms/README.md`).
 
 ## Schemas
 
@@ -336,11 +517,115 @@ need `locks: target:`. The `sqlsc` schema is never scripted or compared.
   shows them as *you (coop-agent)*, and your `checkin` commits and releases them,
   so you review the agent's change and check it in. The agent cannot take yours.
 
-Checkouts are optional. A team that never checks anything out loses nothing
-else: `commit` and `get-latest` still refuse to write over a change the other side
-made since the last sync (see *Which side changed*), and no lock table is created
-until the first `checkout`. Use them when two people are likely to edit the same
-object in the same week; skip them while a team is getting used to the files.
+Checking out an object is optional. Commit still needs to check whether
+someone else has it checked out. A reachable database with no lock table yet
+counts as having no checkouts. The usual protections against writing over
+changes since the last sync still apply (see *Which side changed*).
+
+### A shared checkout database
+
+A Fabric Lakehouse SQL endpoint and a Synapse serverless SQL pool cannot
+hold the checkout table. Add a second target to `sqlsc.yml` and point
+`locks.target` at it. For example, this repo compares a Synapse database
+with the scripts and keeps checkouts in Azure SQL.
+
+```yaml
+target: dev
+targets:
+  dev:
+    kind: synapse_serverless
+    server: <workspace>-ondemand.sql.azuresynapse.net
+    database: <database>
+    auth: entra
+  checkout-locks:
+    kind: azure_sql
+    server: <server>.database.windows.net
+    database: <checkout database>
+    auth: entra
+locks:
+  target: checkout-locks
+```
+
+The checkout database can be an Azure SQL database, a SQL Server database, a
+Fabric SQL database or a Fabric Warehouse. Scripting and comparison still use
+the working target (`dev` above).
+
+- **Everyone uses the same database and repo scope.** Commit `sqlsc.yml` so
+  every clone uses the same checkout server and database. By default sqlsc
+  uses the normalized Git origin URL as the scope. Without an origin it uses
+  the repo folder's name. Set `repo: <shared-scope>` under `locks:` if those
+  defaults differ between teammates.
+- **The first `sqlsc checkout` creates the table.** Nothing is created before
+  that, and not by `init` or `status`. Whoever runs it first needs the right to
+  create a schema and a table there (`sqlsc.ObjectLock`); after that, everyone
+  needs to read and write that table.
+- **Without one, `status` works and `commit` stops.** `sqlsc status` (and
+  Refresh in the SSMS add-in) compare as usual, with a warning that the
+  checkouts could not be read. `sqlsc commit` then stops with "Not committed:
+  Checkouts could not be read", because it cannot know whether a teammate has
+  an object checked out.
+- **Fix the configuration or restore access before committing.** Avoid using
+  `commit --force` as a workaround. It skips the ownership check and can
+  commit objects a teammate has checked out.
+
+If the working target cannot hold the table and you omit the checkout
+database, `sqlsc init` still succeeds and writes a valid `sqlsc.yml`. It
+prints a warning or includes it in the JSON `warnings` list. To write the
+second target and the `locks:` settings during setup, run the following
+command with your server and database names.
+
+```powershell
+sqlsc init --target dev --kind synapse_serverless --server "<workspace>-ondemand.sql.azuresynapse.net" --database "<database>" --locks-server "<server>.database.windows.net" --locks-database "<checkout database>"
+```
+
+Supply both `--locks-server` and `--locks-database`. The checkout target needs
+a distinct name (`--locks-name`, default `checkout-locks`) and a kind that holds
+tables (`--locks-kind`, default `azure_sql`). `--locks-auth` defaults to
+`windows` for SQL Server and `entra` for the other supported kinds. SQL
+authentication needs a `user` in the checkout target, which these flags cannot
+set. Configure that target in `sqlsc.yml` if it needs SQL authentication.
+`init` connects to neither database. With a checkout target configured,
+`sqlsc --json init` includes its name in `locks_target`.
+
+In SSMS, use **Repo settings...** in the open repo to see the checkout
+database and the result of the last Refresh. If no shared host is set,
+choose **Set checkout database...**. Enter the approved shared server and
+database, check the kind and choose a new target name. The defaults are
+Azure SQL and `checkout-locks`. Review both the new target and `locks.target`
+before choosing **Add to sqlsc.yml**. The two edits run in order. If the
+second fails, the target remains and the dialog tells you to check
+`locks.target`. To change a host already set, edit `sqlsc.yml` by hand.
+The same optional checkout fields are available during Initialize.
+
+On **Refresh**, the SSMS add-in shows checkout problems alongside the
+comparison. **Copy example** copies placeholder YAML for a missing setup.
+Merge the new entry into the existing `targets:` block, set `locks.target`
+and fill in the placeholders. Copying the example leaves the file alone. If Azure
+requests a fresh sign-in for the checkout target, **Sign in to Azure** retries
+Refresh once after verification. If the database denies access, the banner
+shows the error without a sign-in button.
+
+`sqlsc --json status` includes a `checkouts` object like this one.
+
+```json
+{"checkouts": {"state": "not_configured", "lock_target": null, "message": "…", "configured": false}}
+```
+
+| `state` | Meaning |
+| --- | --- |
+| `ok` | The checkouts were read (a table that does not exist yet reads as none) |
+| `not_configured` | There is nowhere to keep them: the working target cannot hold the table and `locks: target:` is missing, or names a target that does not exist or cannot hold it either |
+| `unreachable` | The checkout database could not be connected to or read |
+| `access_denied` | It answered, and refused the sign-in or the read |
+| `sign_in_required` | Azure wants a fresh sign-in for it; `sqlsc sign-in --target <lock_target>` |
+
+`lock_target` names the configured target or the working target if it can
+hold the table. It is `null` when neither is available. `configured` says
+whether `locks.target` was set explicitly. When the host is known, `kind`,
+`server` and `database` identify it. `message` gives the
+sanitized reason for a failure and is `null` on success. `code` appears when
+Azure supplies an Entra error code. The existing `warnings` list still carries
+the text warning. Use `checkouts.state` to decide what action to offer.
 
 ### Who prepared a change
 
@@ -514,7 +799,7 @@ in `Migrations/` next to the object folders, one file each, named so they sort
 in the order they should run:
 
 ```powershell
-sqlsc migrations add backfill-region          # database/Migrations/20261020103000_backfill-region.sql
+sqlsc migrations add backfill-region          # Sales/Migrations/20261020103000_backfill-region.sql
 sqlsc migrations add widen-code --before      # the same, run before the structural changes
 sqlsc migrations -t test                      # which scripts test has run, which are pending
 ```
@@ -562,7 +847,7 @@ Two layouts, one per repo. `type` is the older shape, the one Redgate SQL Source
 Control uses (sqlsc's default before 1.0.16):
 
 ```
-database/
+Sales/
   Migrations/20261020103000_backfill-region.sql
   Security/Schemas/sales.sql
   Tables/sales.Customer.sql
@@ -580,7 +865,7 @@ Visual Studio database projects write (checked against SSMS 22, DacFx 170), so a
 repo one of them started works as it is:
 
 ```
-database/
+Sales/
   Migrations/20261020103000_backfill-region.sql
   Security/sales.sql
   sales/Tables/Customer.sql          (its DML triggers follow the table, after GO)
