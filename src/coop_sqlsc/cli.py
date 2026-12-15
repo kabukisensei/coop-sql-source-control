@@ -185,7 +185,9 @@ def main(ctx: click.Context, as_json: bool, config_path: Path | None) -> None:
     help="How to sign in (default depends on kind: entra, the Azure CLI's sign-in, for Azure SQL and Fabric).",
 )
 @click.option(
-    "--user", help="User name for SQL authentication, or the account for entra-interactive (required for both)."
+    "--user",
+    help="User name for SQL authentication (required), or the account entra-interactive offers at its prompt "
+    "(optional).",
 )
 @click.option("--trust-server-certificate", is_flag=True, help="Accept a self-signed certificate (local dev only).")
 @click.option(

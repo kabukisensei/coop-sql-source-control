@@ -171,9 +171,11 @@ managed identity. Set `tenant_id` on a target to pin a tenant.
 `auth: entra` (the Azure CLI's sign-in) is the default for Azure SQL, and the
 one to use there; `sqlsc init` writes it into `sqlsc.yml` for a new Azure SQL,
 Fabric or Synapse target. `auth: entra-interactive` makes the ODBC driver open its own
-sign-in window instead, and it needs `user:` (the account to sign in as, for
-example `ada@example.com`): a target without one is refused when `sqlsc.yml` is
-read, and `sqlsc init --auth entra-interactive` without `--user` writes nothing.
+sign-in window instead, so it needs a person in front of that window: it works
+from a terminal, and fails when sqlsc runs in the background (under the SSMS
+add-in, in CI), where no window can appear. `user:` is optional for it (the
+account the window offers, for example `ada@example.com`). When such a login
+fails, the error says to use `auth: entra` and `sqlsc sign-in` instead.
 
 When the repo (or a parent folder) has coop's `.coop/project.yml`, its
 `sql_targets` entries are targets too, and its `default_environment` is the
@@ -242,8 +244,8 @@ code is 2, as for every problem the user has to fix.
 
 `auth: entra` is the default for Azure SQL, Fabric and Synapse targets, and the
 mode `sqlsc sign-in` is for. `auth: entra-interactive` leaves the sign-in to the
-ODBC driver's own window, which the Azure CLI's sign-in does not feed, and it
-needs a `user:` on the target (see *Targets*).
+ODBC driver's own window, which the Azure CLI's sign-in does not feed and which
+cannot open when sqlsc runs in the background (see *Targets*).
 
 In the SSMS add-in a `sign_in_required` answer shows a **Sign in to Azure**
 button that runs this command (see `ssms/README.md`).

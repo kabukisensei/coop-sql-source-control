@@ -734,7 +734,22 @@ def driver_error(target: Target, exc: Exception) -> ConnectError:
             kind=DATABASE_ACCESS_DENIED,
             target=target.name,
         )
-    return ConnectError(_explain(target, exc), target=target.name)
+    message = _explain(target, exc)
+    if target.auth == "entra-interactive" and _NO_PROMPT_RE.search(text):
+        message = f"{message} {NEEDS_A_PERSON}"
+    return ConnectError(message, target=target.name)
+
+
+# How ODBC Driver 18 words an `ActiveDirectoryInteractive` login that did not happen: SQLSTATE
+# FA004, "Failed to authenticate the user '...' in Entra ID (Authentication option is
+# 'ActiveDirectoryInteractive')", Windows error 0x534. The usual reason is that nobody could
+# answer the driver's sign-in prompt, because sqlsc was started by a program with no window.
+# (An empty `UID` is not the reason: for this method the driver takes it only as a hint.)
+_NO_PROMPT_RE = re.compile(r"\bFA004\b|Failed to authenticate the user|\b0x534\b", re.IGNORECASE)
+NEEDS_A_PERSON = (
+    "`auth: entra-interactive` needs a person at a sign-in prompt; when sqlsc runs in the background "
+    "(for example under the SSMS add-in), use `auth: entra` and `sqlsc sign-in`."
+)
 
 
 def _explain(target: Target, exc: Exception) -> str:

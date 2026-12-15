@@ -149,3 +149,11 @@ DRIVER_UNAVAILABLE = (
     "ID of '00000000-0000-0000-0000-00000000cccc'. (40613) (SQLDriverConnect)"
 )
 DRIVER_SQL_LOGIN_FAILED = f"[28000] {_DRIVER}Login failed for user 'app_reader'. (18456) (SQLDriverConnect)"
+
+# The ODBC driver's own sign-in (`auth: entra-interactive`) not happening. The sentence is the
+# one a teammate's Refresh showed under the SSMS add-in; the SQLSTATE and the driver prefix
+# around it are put together from the driver's usual shape, not captured.
+DRIVER_INTERACTIVE_FAILED = (
+    "[FA004] [Microsoft][ODBC Driver 18 for SQL Server][SQL Server]Failed to authenticate the user '' in Entra ID "
+    "(Authentication option is 'ActiveDirectoryInteractive').\r\nError code 0x534; state 11 (0) (SQLDriverConnect)"
+)
