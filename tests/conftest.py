@@ -11,6 +11,15 @@ from coop_sqlsc.objects import batches
 SAMPLE = Path(__file__).parent / "sql" / "sample_db.sql"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_git_discovery(tmp_path_factory, monkeypatch):
+    """Keep an enclosing checkout out of Git's search, even when TMPDIR is in a repo.
+
+    Repositories and stray .git folders created under tmp_path remain visible.
+    """
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path_factory.getbasetemp().parent))
+
+
 def run_script(conn, text: str) -> None:
     cur = conn.cursor()
     for batch in batches(text):
