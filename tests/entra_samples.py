@@ -11,10 +11,17 @@ Where each sample comes from:
 - REAL_CLI_NOT_FOUND and REAL_NOT_LOGGED_IN are the exact text azure-identity 1.27.1
   raised offline on a Linux machine, with `az` off PATH and with `az` installed but not
   logged in. Nothing in them names a person, a tenant or a machine.
-- AADSTS70043 (SYNTHETIC_AADSTS70043) is NOT a real capture. The list around it is what
-  azure-identity 1.27.1 really builds (its az subprocess was faked to fail), but the
-  `ERROR: AADSTS70043: ...` text az printed is written from the documented wording, with
-  made-up ids. Replace AZ_AADSTS70043 with the real, redacted az output when there is one.
+- REAL_AZ_AADSTS70043 is what the Azure CLI really printed when the sign-in had expired
+  under a Conditional Access sign-in frequency rule, with every timestamp and id replaced
+  by `[REDACTED]` by the repo's owner. It is one line, it puts `SubError:` and
+  `V2Error: invalid_grant` in front of the code, and it ends with the Windows account
+  broker's `Status_InteractionRequired`. REAL_AADSTS70043 is that line as the
+  AzureCliCredential entry of the list azure-identity builds.
+- SYNTHETIC_AADSTS70043 is NOT a real capture, and is kept as a second shape: the code
+  straight after `ERROR:`, ids that are not redacted (so the tests can check they survive)
+  and az's own `az login --scope` advice on the lines after. The list around it is what
+  azure-identity 1.27.1 really builds (its az subprocess was faked to fail); the az text
+  is written from the documented wording, with made-up ids.
 - The other AADSTS samples are built the same way from the synthetic az line.
 """
 
@@ -83,6 +90,16 @@ AZ_AADSTS70043 = (
 )
 
 
+# REAL (redacted): see the module docstring. Not one character of it is made up.
+REAL_AZ_AADSTS70043 = (
+    "ERROR: SubError: token_expired V2Error: invalid_grant AADSTS70043: The refresh token has expired or "
+    "is invalid due to sign-in frequency checks by conditional access. The token was issued on "
+    "[REDACTED] and the maximum allowed lifetime for this request is 86400. Trace ID: [REDACTED] "
+    "Correlation ID: [REDACTED] Timestamp: [REDACTED]. Status: "
+    "Response_Status.Status_InteractionRequired, Error code: 3399614467, Tag: 558133256"
+)
+
+
 def az_error(code: str, text: str = "The request was refused.") -> str:
     """SYNTHETIC az stderr for any Entra code, in the same shape as AZ_AADSTS70043."""
     return f"ERROR: {code}: {text} {_IDS}\n" + _AZ_ADVICE
@@ -111,6 +128,7 @@ def without_azure_cli(first_credential: str) -> str:
 
 
 SYNTHETIC_AADSTS70043 = aggregated(AZ_AADSTS70043)
+REAL_AADSTS70043 = aggregated(REAL_AZ_AADSTS70043)
 
 # az crashed and dumped a traceback, as it does for some token failures. SYNTHETIC.
 AZ_TRACEBACK = (

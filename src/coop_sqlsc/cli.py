@@ -168,6 +168,9 @@ def main(ctx: click.Context, as_json: bool, config_path: Path | None) -> None:
 
 # --- init / targets --------------------------------------------------------------
 
+DEFAULT_LOCKS_KIND = "azure_sql"
+DEFAULT_LOCKS_NAME = "checkout-locks"
+
 
 @main.command()
 @click.option(
@@ -209,6 +212,25 @@ def main(ctx: click.Context, as_json: bool, config_path: Path | None) -> None:
     help="Also run `git init` in the repo folder when it is not inside a Git repository yet "
     "(no commit, no remote, no settings).",
 )
+@click.option(
+    "--locks-server",
+    help="Server of a shared checkout database: a second target that only holds the checkout table. "
+    "For a kind that cannot hold it (a Lakehouse endpoint, Synapse serverless). Needs --locks-database.",
+)
+@click.option("--locks-database", help="Database of the shared checkout database. Needs --locks-server.")
+@click.option(
+    "--locks-kind",
+    type=click.Choice(list(KINDS)),
+    help=f"Kind of the shared checkout database; it has to be able to hold a table. Default: {DEFAULT_LOCKS_KIND}.",
+)
+@click.option(
+    "--locks-auth",
+    type=click.Choice(config_mod.AUTH_MODES),
+    help="How to sign in to the shared checkout database (default depends on its kind, as for --auth).",
+)
+@click.option(
+    "--locks-name", help=f"Name of the target for the shared checkout database. Default: {DEFAULT_LOCKS_NAME}."
+)
 @click.pass_obj
 def init(
     opts: Opts,
@@ -226,11 +248,24 @@ def init(
     force: bool,
     with_sqlproj: bool,
     git_init: bool,
+    locks_server: str | None,
+    locks_database: str | None,
+    locks_kind: str | None,
+    locks_auth: str | None,
+    locks_name: str | None,
 ) -> None:
-    """Link this repo to a database by writing sqlsc.yml."""
+    """Link this repo to a database by writing sqlsc.yml.
+
+    Nothing is connected to: init only writes files. A kind that cannot hold the checkout
+    table (a Lakehouse endpoint, Synapse serverless) needs a shared checkout database
+    before Commit works; --locks-server and --locks-database write one as a second target.
+    """
     path = (opts.config_path or Path.cwd() / config_mod.CONFIG_NAME).resolve()
     if path.exists() and not force:
         fail(opts, "config", f"{path} already exists. Use --force to replace it.")
+    locks_target, locks_entry = _locks_host(
+        opts, target_name, locks_server, locks_database, locks_kind, locks_auth, locks_name
+    )
     entry: dict[str, Any] | None = None
     if kind or server or database:
         entry = {"kind": kind, "server": server, "database": database, "auth": auth, "user": user}
@@ -274,7 +309,16 @@ def init(
             f"{folder} already holds files in the `{found}` layout; `--layout {layout}` would not read them.",
         )
     chosen = layout or found or layout_mod.SCHEMA_LAYOUT
-    config_mod.write_new(path, folder=folder, target=target_name, target_entry=entry, filters=filters, layout=chosen)
+    config_mod.write_new(
+        path,
+        folder=folder,
+        target=target_name,
+        target_entry=entry,
+        filters=filters,
+        layout=chosen,
+        locks_target=locks_target,
+        locks_entry=locks_entry,
+    )
     use_layout(chosen)
     attributes = path.parent / ".gitattributes"
     if not attributes.exists():
@@ -284,6 +328,7 @@ def init(
     project = None
     if with_sqlproj:
         project, _ = _write_sqlproj(opts, config_mod.load(config_path=path), target_name, force=force)
+    init_warnings = _init_warnings(path, target_name, kind, locks_target)
     # Last, so that everything init writes is on disk whatever git does: a missing git
     # leaves a finished setup that only lacks its repository.
     git_initialized, git_root = False, None
@@ -310,6 +355,10 @@ def init(
             **({"sqlproj": project} if project else {}),
             # Only with --git-init: without the flag the document is what it always was.
             **({"git_initialized": git_initialized} if git_init else {}),
+            # Likewise: `locks_target` only when a checkout database was named, `warnings`
+            # only when there is something to warn about.
+            **({"locks_target": locks_target} if locks_target else {}),
+            **({"warnings": init_warnings} if init_warnings else {}),
         },
     )
     if not opts.as_json:
@@ -325,7 +374,93 @@ def init(
                 f"  {escape(str(path.parent))} is already inside a Git repository ({escape(str(git_root))}), "
                 "so `git init` was not run."
             )
+        if locks_target:
+            console.print(
+                f"  Checkouts will be kept in the target [bold]{escape(locks_target)}[/]. Nothing was created "
+                "there: the first [bold]sqlsc checkout[/] creates the table, and needs the rights to."
+            )
         console.print(f"  Object scripts will live in [bold]{escape(folder)}/[/]. Next: [bold]sqlsc status[/]")
+        _print_warnings(init_warnings)
+
+
+def _locks_host(
+    opts: Opts,
+    working: str,
+    server: str | None,
+    database: str | None,
+    kind: str | None,
+    auth: str | None,
+    name: str | None,
+) -> tuple[str, dict[str, Any] | None]:
+    """The shared checkout database `init` was given with --locks-*, as (target name, its
+    sqlsc.yml entry); ("", None) when none was given. This only checks what was typed:
+    nothing is connected to, and no table is created (the first `sqlsc checkout` does that).
+    Runs before init writes anything, so a refusal leaves the folder as it was."""
+    options = (
+        ("--locks-server", server),
+        ("--locks-database", database),
+        ("--locks-kind", kind),
+        ("--locks-auth", auth),
+        ("--locks-name", name),
+    )
+    given = [flag for flag, value in options if value]
+    if not given:
+        return "", None
+    if not server or not database:
+        fail(
+            opts,
+            "config",
+            "A shared checkout database is named by --locks-server and --locks-database together "
+            f"(only {', '.join(given)} was given). Nothing was written.",
+        )
+    chosen = (name or DEFAULT_LOCKS_NAME).strip()
+    if chosen == working:
+        fail(
+            opts,
+            "config",
+            f"--locks-name '{chosen}' is the name of the working target. The checkout database is a second "
+            "target and never replaces it; give it another name. Nothing was written.",
+        )
+    kind = kind or DEFAULT_LOCKS_KIND
+    if not KINDS[kind]["tables"]:
+        able = ", ".join(able_kind for able_kind, caps in KINDS.items() if caps["tables"])
+        fail(
+            opts,
+            "config",
+            f"--locks-kind {kind} will not do: a {KINDS[kind]['label']} cannot hold the checkout table. "
+            f"Use one of: {able}. Nothing was written.",
+        )
+    entry: dict[str, Any] = {"kind": kind, "server": server, "database": database, "auth": auth}
+    try:
+        built = config_mod.build_target(chosen, entry)
+    except ConfigError as exc:
+        fail(opts, "config", f"{exc} Nothing was written.")
+        raise
+    if not auth and built.auth == "entra":
+        entry["auth"] = built.auth  # written down, as for the working target
+    return chosen, entry
+
+
+def _init_warnings(path: Path, target_name: str, kind: str | None, locks_target: str) -> list[str]:
+    """What `init` has to say about the setup it has just written. One thing today: a
+    working target that cannot hold the checkout table, with no checkout database named.
+    The setup is valid and status works, so this is a warning; but Commit will stop until
+    the team has one, and init is the moment to say so. Reads sqlsc.yml only."""
+    if locks_target:
+        return []
+    if not kind:  # the target is borrowed from coop's contract
+        try:
+            kind = config_mod.load(config_path=path).target(target_name, lookup=False).kind
+        except (ConfigError, ValueError):
+            return []
+    if KINDS[kind]["tables"]:
+        return []
+    return [
+        f"No checkout database is configured: a {KINDS[kind]['label']} cannot hold the checkout table. "
+        "`sqlsc status` and Refresh work, but Commit will be blocked until `locks: target:` in sqlsc.yml "
+        "names an Azure SQL, SQL Server or Fabric Warehouse target the whole team can reach "
+        "(see *Checkout and check-in* in the README)."
+    ]
 
 
 @main.command("sign-in")
@@ -542,6 +677,8 @@ def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | 
                 for c in changes
             ],
             "locks": [{**lock.to_json(), "mine": _same_user(lock.locked_by, who)} for lock in held.values()],
+            # Whether the checkouts could be read, and why not when they could not (see _peek_locks).
+            "checkouts": state.checkouts,
             "migrations": {
                 "pending": [m.to_json() for m in pending],
                 "edited": [m.to_json() for m in migrations_mod.edited(state.migrations, state.applied)],
@@ -1715,6 +1852,7 @@ def _peek_locks(state: State, as_user: str | None) -> tuple[dict[ObjectKey, Lock
     except (ConfigError, LockError) as exc:
         problem = f"Checkouts could not be read: {exc}"
         state.warnings.append(problem)
+        state.checkouts = _checkouts(CHECKOUTS_NOT_CONFIGURED, cfg.lock_target or None, str(exc))
         return {}, who, problem
     try:
         conn = open_connection(target)
@@ -1725,8 +1863,51 @@ def _peek_locks(state: State, as_user: str | None) -> tuple[dict[ObjectKey, Lock
     except Exception as exc:  # connect or query failure
         problem = f"Checkouts could not be read from '{target.name}': {_first_error_line(exc)}"
         state.warnings.append(problem)
+        state.checkouts = _checkouts_failure(target.name, exc)
         return {}, who, problem
+    state.checkouts = _checkouts(CHECKOUTS_OK, target.name)
     return {lock.key: lock for lock in rows}, who, None
+
+
+# The `state` of status's `checkouts` object: why the checkouts are known, or are not.
+CHECKOUTS_OK = "ok"  # read (a lock table that does not exist yet reads as no checkouts)
+CHECKOUTS_NOT_CONFIGURED = "not_configured"  # nowhere to keep them: sqlsc.yml has to name a checkout database
+CHECKOUTS_UNREACHABLE = "unreachable"  # the checkout database could not be connected to or read
+CHECKOUTS_ACCESS_DENIED = "access_denied"  # it answered, and refused the login or the read
+CHECKOUTS_SIGN_IN_REQUIRED = "sign_in_required"  # Azure wants a fresh sign-in for it
+_READ_DENIED = ("permission was denied", "(229)", "(916)")  # SELECT denied; not allowed into the database
+
+
+def _checkouts(state: str, lock_target: str | None, message: str | None = None, code: str = "") -> dict[str, Any]:
+    """status's `checkouts` object. `lock_target` is the target the checkouts are (to be)
+    read from, None when sqlsc.yml names none and the working target cannot hold them.
+    `code` (an Entra error code) is there only when one is known."""
+    found: dict[str, Any] = {
+        "state": state,
+        "lock_target": lock_target,
+        "message": scrub_secrets(message) if message else None,
+    }
+    if code:
+        found["code"] = code
+    return found
+
+
+def _checkouts_failure(lock_target: str, exc: Exception) -> dict[str, Any]:
+    """`checkouts` for a checkout database that is configured and did not answer. The state
+    follows the error kind the connection gave (see connect.py), so that it agrees with
+    what the same failure is called when it stops a command: `sign_in_required` as it is,
+    `database_access_denied` as `access_denied`, anything else as `unreachable`. A read the
+    database refused after connecting (SELECT denied on the lock table) is `access_denied` too."""
+    kind = exc.kind if isinstance(exc, ConnectError) else ""
+    code = exc.code if isinstance(exc, ConnectError) else ""
+    refused = not isinstance(exc, (ConnectError, ConfigError)) and any(sign in str(exc) for sign in _READ_DENIED)
+    if kind == connect_mod.SIGN_IN_REQUIRED:
+        state = CHECKOUTS_SIGN_IN_REQUIRED
+    elif kind == connect_mod.DATABASE_ACCESS_DENIED or refused:
+        state = CHECKOUTS_ACCESS_DENIED
+    else:
+        state = CHECKOUTS_UNREACHABLE
+    return _checkouts(state, lock_target, _first_error_line(exc), code)
 
 
 def _resolve(
@@ -1872,6 +2053,9 @@ class State:
     # Empty when the comparison is complete. Says nothing about the changes found.
     incomplete: list[dict[str, Any]] = field(default_factory=list)
     push_error: str | None = None
+    # status's `checkouts` object: whether the checkouts could be read and, when not, why
+    # (see _peek_locks, which sets it). None until they have been looked at.
+    checkouts: dict[str, Any] | None = None
     setup_files: list[str] = field(default_factory=list)  # sqlsc.yml and friends, taken along by a commit
     # Files laid out schema first (`dbo/Tables/Customer.sql`: SSMS's Create Project from
     # Database, SqlPackage), which sqlsc does not read. status warns; every command that

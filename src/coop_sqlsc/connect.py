@@ -289,7 +289,14 @@ def classify_token_failure(text: str) -> tuple[str, str]:
     all but one of them is noise on a developer's machine (no managed identity, no VS Code
     sign-in). What the Azure CLI said decides: its Entra code first, then whether it is
     installed at all, then whether it asks for a login. A code from another credential
-    counts only when the Azure CLI gave none. Anything not certain stays `connect`."""
+    counts only when the Azure CLI gave none. Anything not certain stays `connect`.
+
+    Two things the Azure CLI says are signs of a sign-in that has to be renewed without
+    being proof of it: `invalid_grant` (what OAuth answers for a refresh token it no
+    longer takes) and `Status_InteractionRequired` (the Windows account broker's status).
+    Neither decides alone. Two signs together do, where a sign is one of those two or an
+    Entra code the table does not know: an unknown code that comes with either of them
+    is a sign-in to renew, and so are the two of them together."""
     cli = azure_cli_part(text)
     code = entra_code(cli)
     if not code and _CLI_MISSING_RE.search(cli):
@@ -299,6 +306,9 @@ def classify_token_failure(text: str) -> tuple[str, str]:
         return (SIGN_IN_REQUIRED if ENTRA_CODES[code][0] else "connect"), code
     if _ASKS_FOR_LOGIN_RE.search(cli):
         return SIGN_IN_REQUIRED, code
+    signs = (bool(code), bool(_INVALID_GRANT_RE.search(cli)), bool(_INTERACTION_STATUS_RE.search(cli)))
+    if sum(signs) >= 2:
+        return SIGN_IN_REQUIRED, code
     return "connect", code
 
 
@@ -307,9 +317,13 @@ _LIST_EDGE_RE = re.compile(
     r"^(DefaultAzureCredential failed to retrieve|Attempted credentials:|To mitigate this issue)"
 )
 _CLI_MISSING_RE = re.compile(r"Azure CLI not found on path|'az' is not recognized|FileNotFoundError", re.IGNORECASE)
+# What asks for a login in so many words. The broker's `Status_InteractionRequired` is left
+# out of this on purpose: it is a supporting sign (see classify_token_failure), not proof.
 _ASKS_FOR_LOGIN_RE = re.compile(
-    r"az login|interaction[_ ]?required|interactive authentication is needed", re.IGNORECASE
+    r"az login|(?<!Status_)interaction[_ ]?required|interactive authentication is needed", re.IGNORECASE
 )
+_INVALID_GRANT_RE = re.compile(r"\binvalid_grant\b")
+_INTERACTION_STATUS_RE = re.compile(r"Status_InteractionRequired")
 
 
 def entra_code(text: str) -> str:

@@ -137,6 +137,7 @@ $ coop-sqlsc --json status --target dev
   "user": "ada@example.com",
   "changes": [{"action": "new", "origin": "database", "type": "view", "schema": "dbo", "name": "vSales", "object": "[dbo].[vSales]", "path": "Views/dbo.vSales.sql", "locked_by": null, "mine": false}],
   "locks": [],
+  "checkouts": {"state": "ok", "lock_target": "dev", "message": null},
   "warnings": []
 }
 ```
@@ -167,6 +168,15 @@ still lists it under `git.unmerged`; for a migration script `type` is `migration
 that were found. A plain `status` exits 0 either way; `status --exit-code` exits
 3 when the comparison was incomplete, with or without changes, and 1 when it was
 complete and anything differs.
+
+`checkouts` says whether the checkouts could be read: `state` is `ok`,
+`not_configured` (the target cannot hold the checkout table and `locks: target:`
+names nothing usable), `unreachable`, `access_denied` or `sign_in_required`,
+with the `lock_target` they are read from, a `message` when they could not be,
+and the Entra error `code` when there is one. Read it rather than the warnings.
+When it is not `ok`, `commit` will stop with a `locks` error: say why, and do
+not answer it with `--force` unless the person asks for that (see *A shared
+checkout database* in the README).
 
 `user` is who sqlsc ran as (git `user.email`, or `--as`); `locked_by` names
 who has an object checked out and `mine` is true when that is this user, so

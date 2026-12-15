@@ -405,7 +405,12 @@ def write_new(
     target_entry: dict[str, Any] | None,
     filters: dict[str, list[str]] | None = None,
     layout: str = "",
+    locks_target: str = "",
+    locks_entry: dict[str, Any] | None = None,
 ) -> None:
+    """Writes a new sqlsc.yml. `locks_target` and `locks_entry` add a second target, the
+    shared checkout database, and the `locks: target:` that names it; the working target
+    (`target`) is written exactly as without them."""
     lines = [
         "# coop-sql-source-control: links this repo to a database.",
         f"folder: {_yaml_text(folder)}",
@@ -415,13 +420,18 @@ def write_new(
     lines.append(f"target: {target}")
     for key, names in (filters or {}).items():
         lines.append(f"{key}: {_yaml_scalar(list(names))}")
-    if target_entry:
+    entries = {name: entry for name, entry in ((target, target_entry), (locks_target, locks_entry)) if entry}
+    if entries:
         lines.append("targets:")
-        lines.append(f"  {target}:")
-        for key, value in target_entry.items():
+    for name, entry in entries.items():
+        lines.append(f"  {name}:")
+        for key, value in entry.items():
             if value in (None, ""):
                 continue
             lines.append(f"    {key}: {_yaml_scalar(value)}")
+    if locks_target and locks_entry:
+        lines.append("locks:")
+        lines.append(f"  target: {locks_target}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
