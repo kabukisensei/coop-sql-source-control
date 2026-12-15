@@ -81,7 +81,7 @@ namespace CoopSqlSourceControl
                     await OpenRepoAsync(last.ConfigPath);
                 }
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
@@ -206,7 +206,7 @@ namespace CoopSqlSourceControl
                     await OpenRepoAsync(dialog.FileName);
                 }
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
@@ -243,7 +243,7 @@ namespace CoopSqlSourceControl
                     await OpenRepoAsync(path);
                 }
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
@@ -302,7 +302,7 @@ namespace CoopSqlSourceControl
             {
                 await RefreshAsync();
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
@@ -396,7 +396,7 @@ namespace CoopSqlSourceControl
 
                 await RefreshAsync();
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
@@ -538,7 +538,7 @@ namespace CoopSqlSourceControl
                 ShowOutput(text.Length == 0 ? "No differences." : text.ToString());
                 Say(text.Length == 0 ? "No differences." : "The differences for " + selected.Count + " object(s) are in Output.");
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
@@ -604,7 +604,7 @@ namespace CoopSqlSourceControl
                     + (skipped.Count > 0 ? " Left for whoever has them checked out: " + string.Join(", ", skipped) + "." : string.Empty)
                     + (heldBack.Count > 0 ? " Left because the repo changed them since your last sync (see Changed in; Get latest applies them): " + string.Join(", ", heldBack) + "." : string.Empty));
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
@@ -641,7 +641,7 @@ namespace CoopSqlSourceControl
                 await RefreshAsync();
                 Say("Now tracking the rows of " + string.Join(", ", tracked) + ". Commit adds the data file" + (tracked.Count == 1 ? string.Empty : "s") + " to the repo.");
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
@@ -709,7 +709,7 @@ namespace CoopSqlSourceControl
                 await RefreshAsync();
                 Say(report);
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
@@ -761,7 +761,7 @@ namespace CoopSqlSourceControl
                     ? "Checked out " + granted + " object(s); they are on the Checkouts tab."
                     : "Checked out by someone else: " + string.Join(", ", taken.Select(l => l.Object + " (" + l.LockedBy + ")")) + ".");
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
@@ -818,7 +818,7 @@ namespace CoopSqlSourceControl
             {
                 await CheckinAsync(Names(SelectedChanges), commit: true);
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
@@ -834,7 +834,7 @@ namespace CoopSqlSourceControl
             {
                 await CheckinAsync(SelectedLocks, commit: true);
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
@@ -846,7 +846,7 @@ namespace CoopSqlSourceControl
             {
                 await CheckinAsync(SelectedLocks, commit: false);
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
@@ -875,7 +875,7 @@ namespace CoopSqlSourceControl
                     Say("Released " + TargetInfo.Items(result.Json, "released").Count() + " checkout(s).");
                 }
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
@@ -1106,7 +1106,7 @@ namespace CoopSqlSourceControl
                     ShowOutput(result.ErrorMessage, switchTab: false);
                 }
             }
-            catch (Exception exc)
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 ShowUnexpectedError(exc);
             }
