@@ -306,7 +306,7 @@ def classify_token_failure(text: str) -> tuple[str, str]:
         return (SIGN_IN_REQUIRED if ENTRA_CODES[code][0] else "connect"), code
     if _ASKS_FOR_LOGIN_RE.search(cli):
         return SIGN_IN_REQUIRED, code
-    signs = (bool(code), bool(_INVALID_GRANT_RE.search(cli)), bool(_INTERACTION_STATUS_RE.search(cli)))
+    signs = (bool(entra_code(cli)), bool(_INVALID_GRANT_RE.search(cli)), bool(_INTERACTION_STATUS_RE.search(cli)))
     if sum(signs) >= 2:
         return SIGN_IN_REQUIRED, code
     return "connect", code

@@ -105,6 +105,20 @@ def test_a_sign_in_another_credentials_line_is_not_the_azure_clis():
     assert connect.classify_token_failure(noisy) == ("connect", UNKNOWN)
 
 
+def test_cli_invalid_grant_cannot_borrow_an_unknown_code_from_powershell():
+    text = samples.aggregated("ERROR: invalid_grant", powershell=f"{UNKNOWN}: Request refused.")
+    assert connect.classify_token_failure(text) == ("connect", UNKNOWN)
+
+
+def test_cli_invalid_grant_with_the_real_expired_sign_in_keeps_its_code():
+    assert connect.classify_token_failure(samples.REAL_AADSTS70043) == ("sign_in_required", "AADSTS70043")
+
+
+def test_cli_invalid_grant_with_its_own_unknown_code_requires_sign_in():
+    text = samples.aggregated(f"ERROR: invalid_grant {UNKNOWN}: Request refused.")
+    assert connect.classify_token_failure(text) == ("sign_in_required", UNKNOWN)
+
+
 @pytest.mark.parametrize(
     "cli_message",
     [
