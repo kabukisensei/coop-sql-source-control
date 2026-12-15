@@ -89,6 +89,22 @@ namespace CoopSqlSourceControl.Core
             return Run(token, args.Concat(objects));
         }
 
+        /// <summary>
+        /// Signs in to Azure for a target (`sqlsc sign-in`): sqlsc runs `az login`, then checks
+        /// that a token can really be acquired. Only run because the user asked for it: it opens
+        /// a sign-in prompt. The token stays inside sqlsc; the answer never holds it.
+        /// </summary>
+        public Task<CliResult> SignInAsync(string target, CancellationToken token)
+        {
+            return Run(token, SignInCommand(target));
+        }
+
+        /// <summary>The command SignInAsync runs, after the `--json --config PATH` every run starts with.</summary>
+        public static IList<string> SignInCommand(string target)
+        {
+            return new List<string> { "sign-in", "--target", target, "--json" };
+        }
+
         private static IEnumerable<string> Push(bool push)
         {
             return push ? new[] { "--push" } : Enumerable.Empty<string>();

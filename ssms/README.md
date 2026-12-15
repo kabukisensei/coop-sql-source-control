@@ -46,6 +46,10 @@ coop-agent and CI always agree.
   releases, **Undo checkout** releases without committing, and **Release…**
   takes someone else's checkout away (`sqlsc unlock --force`).
 - **Output**: diffs, the get-latest script, and connection errors.
+- **Sign in to Azure**: a button that appears under the status line when sqlsc
+  answers that Azure needs a fresh sign-in for the database (an expired sign-in,
+  MFA). The status line names the target and the Entra error code. Clicking it
+  runs `sqlsc sign-in` for that target; nothing is signed in before the click.
 
 ## Install
 
@@ -83,5 +87,5 @@ dotnet test ssms\Core.Tests
 ```
 
 `ssms/Core` holds everything that does not need SSMS (running `sqlsc`, reading
-its JSON, quoting arguments, settings) and is compiled into the extension, so
-the add-in ships as one assembly.
+its JSON, quoting arguments, settings, the rules for what follows a sign-in) and
+is compiled into the extension, so the add-in ships as one assembly.

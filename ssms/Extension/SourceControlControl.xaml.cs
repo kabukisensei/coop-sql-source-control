@@ -27,6 +27,11 @@ namespace CoopSqlSourceControl
         private bool loadingTargets;
         private CancellationTokenSource running;
 
+        // Set while the Sign in to Azure button is up: the target sqlsc said needs a
+        // sign-in, and what was being done when it said so (see SignInPolicy).
+        private string signInTarget;
+        private string signInOperation;
+
         public SourceControlControl()
         {
             InitializeComponent();
@@ -206,7 +211,7 @@ namespace CoopSqlSourceControl
             ShowRecent();
             ClearGrids();
 
-            var result = await RunAsync("Reading the targets in " + path + "…", t => client.TargetsAsync(t));
+            var result = await RunAsync("Reading the targets in " + path + "…", t => client.TargetsAsync(t), operation: Operations.OpenRepo);
             if (result == null)
             {
                 return;
@@ -268,7 +273,7 @@ namespace CoopSqlSourceControl
             }
 
             var target = Target;
-            var result = await RunAsync("Comparing " + target.Name + " with the repo…", t => client.StatusAsync(target.Name, t));
+            var result = await RunAsync("Comparing " + target.Name + " with the repo…", t => client.StatusAsync(target.Name, t), operation: Operations.Refresh);
             if (result == null)
             {
                 ClearRows(); // rows from an earlier answer are no longer known to be true
@@ -300,7 +305,7 @@ namespace CoopSqlSourceControl
                 return;
             }
 
-            var result = await RunAsync("Comparing…", t => client.DiffAsync(Target.Name, Names(selected), t));
+            var result = await RunAsync("Comparing…", t => client.DiffAsync(Target.Name, Names(selected), t), operation: Operations.Diff);
             if (result == null)
             {
                 return;
@@ -352,7 +357,7 @@ namespace CoopSqlSourceControl
             }
 
             var push = PushBox.IsChecked == true;
-            var result = await RunAsync(push ? "Committing and pushing…" : "Committing…", t => client.CommitAsync(Target.Name, Names(selected), CommitMessageBox.Text, t, push));
+            var result = await RunAsync(push ? "Committing and pushing…" : "Committing…", t => client.CommitAsync(Target.Name, Names(selected), CommitMessageBox.Text, t, push), operation: Operations.Commit);
             if (result == null)
             {
                 return;
@@ -394,7 +399,7 @@ namespace CoopSqlSourceControl
                 }
             }
 
-            var result = await RunAsync("Reading the rows…", t => client.DataAddAsync(Target.Name, names, t));
+            var result = await RunAsync("Reading the rows…", t => client.DataAddAsync(Target.Name, names, t), operation: Operations.TrackRows);
             if (result == null)
             {
                 return;
@@ -420,7 +425,7 @@ namespace CoopSqlSourceControl
 
             var target = Target;
             var names = Names(SelectedChanges);
-            var plan = await RunAsync("Working out what get latest would change…", t => client.GetLatestAsync(target.Name, names, true, t));
+            var plan = await RunAsync("Working out what get latest would change…", t => client.GetLatestAsync(target.Name, names, true, t), operation: Operations.GetLatest);
             if (plan == null)
             {
                 return;
@@ -450,7 +455,7 @@ namespace CoopSqlSourceControl
                 return;
             }
 
-            var result = await RunAsync("Updating " + target.Name + "…", t => client.GetLatestAsync(target.Name, names, false, t), acceptFailure: true);
+            var result = await RunAsync("Updating " + target.Name + "…", t => client.GetLatestAsync(target.Name, names, false, t), acceptFailure: true, operation: Operations.GetLatest);
             if (result == null)
             {
                 // Cancelled, or sqlsc stopped without an answer to read: what ran is unknown.
@@ -497,7 +502,7 @@ namespace CoopSqlSourceControl
                 }
             }
 
-            var result = await RunAsync("Checking out…", t => client.CheckoutAsync(Target.Name, names, note, t), acceptFailure: true);
+            var result = await RunAsync("Checking out…", t => client.CheckoutAsync(Target.Name, names, note, t), acceptFailure: true, operation: Operations.CheckOut);
             if (result == null)
             {
                 return;
@@ -589,7 +594,7 @@ namespace CoopSqlSourceControl
                 return;
             }
 
-            var result = await RunAsync("Releasing…", t => client.UnlockAsync(Target.Name, names, true, t));
+            var result = await RunAsync("Releasing…", t => client.UnlockAsync(Target.Name, names, true, t), operation: Operations.Release);
             if (result != null)
             {
                 await RefreshAsync();
@@ -610,7 +615,7 @@ namespace CoopSqlSourceControl
             }
 
             var push = commit && PushBox.IsChecked == true;
-            var result = await RunAsync(commit ? "Checking in…" : "Undoing checkout…", t => client.CheckinAsync(Target.Name, names, CommitMessageBox.Text, commit, t, push), acceptFailure: true);
+            var result = await RunAsync(commit ? "Checking in…" : "Undoing checkout…", t => client.CheckinAsync(Target.Name, names, CommitMessageBox.Text, commit, t, push), acceptFailure: true, operation: commit ? Operations.CheckIn : Operations.UndoCheckout);
             if (result == null)
             {
                 return;
@@ -640,8 +645,10 @@ namespace CoopSqlSourceControl
         /// Runs one sqlsc command with the buttons disabled. Returns null (after
         /// saying why) when sqlsc reported a problem, unless acceptFailure is set
         /// and it still answered with a JSON document (a clash, a failed step).
+        /// `operation` is what the user asked for (see Operations): when sqlsc says
+        /// Azure needs a sign-in, the Sign in to Azure button is offered for it.
         /// </summary>
-        private async Task<CliResult> RunAsync(string doing, Func<CancellationToken, Task<CliResult>> action, bool acceptFailure = false)
+        private async Task<CliResult> RunAsync(string doing, Func<CancellationToken, Task<CliResult>> action, bool acceptFailure = false, string operation = null)
         {
             if (busy)
             {
@@ -651,6 +658,7 @@ namespace CoopSqlSourceControl
             busy = true;
             running = new CancellationTokenSource();
             SetEnabled(false);
+            HideSignIn(); // an earlier offer is about an earlier answer
             Say(doing);
             try
             {
@@ -663,6 +671,12 @@ namespace CoopSqlSourceControl
                 if (result.ErrorKind == "cancelled")
                 {
                     Say("Cancelled. If it was changing the database, Refresh shows where the database is now.");
+                    return null;
+                }
+
+                if (SignInPolicy.OffersSignIn(result.ErrorKind))
+                {
+                    OfferSignIn(result, operation);
                     return null;
                 }
 
@@ -688,6 +702,102 @@ namespace CoopSqlSourceControl
                 running = null;
                 busy = false;
                 SetEnabled(true);
+            }
+        }
+
+        // --- signing in to Azure ---------------------------------------------------------------
+
+        /// <summary>
+        /// Shows the Sign in to Azure button under a status line that names the target and
+        /// why (with the Entra error code when sqlsc kept one). Nothing is run until the
+        /// user clicks it: a background command never opens a sign-in prompt.
+        /// </summary>
+        private void OfferSignIn(CliResult result, string operation)
+        {
+            // sqlsc names the target that needs the sign-in, which is the lock target
+            // when checkouts are kept in another database than the one selected.
+            signInTarget = result.ErrorTarget ?? Target?.Name;
+            signInOperation = operation;
+            Say(SignInPolicy.Prompt(signInTarget, result.ErrorCode));
+            ShowOutput(result.ErrorMessage ?? string.Empty, switchTab: false);
+            SignInButton.Visibility = string.IsNullOrEmpty(signInTarget) ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        private void HideSignIn()
+        {
+            SignInButton.Visibility = Visibility.Collapsed;
+            signInTarget = null;
+            signInOperation = null;
+        }
+
+        /// <summary>
+        /// Runs `sqlsc sign-in` for the target the offer was about, then does what
+        /// SignInPolicy says: Refresh once when Refresh is what failed, and otherwise only
+        /// say what happened. A command that writes is never run again from here. The
+        /// add-in never runs az itself, never signs anyone out and changes no setting.
+        /// </summary>
+        private async void OnSignIn(object sender, RoutedEventArgs e)
+        {
+            var target = signInTarget;
+            var operation = signInOperation;
+            if (client == null || string.IsNullOrEmpty(target) || busy)
+            {
+                return;
+            }
+
+            CliResult result;
+            busy = true;
+            running = new CancellationTokenSource();
+            SetEnabled(false);
+            SignInButton.Visibility = Visibility.Collapsed;
+            Say(SignInPolicy.Waiting(target));
+            try
+            {
+                // The same async runner as every other command, so SSMS stays responsive;
+                // Cancel ends sqlsc and the az it started (SqlscRunner kills the process tree).
+                result = await client.SignInAsync(target, running.Token);
+            }
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
+            {
+                // async void: an exception escaping here would reach SSMS's dispatcher.
+                HideSignIn();
+                Say("The add-in hit an unexpected error; details are in Output.");
+                ShowOutput(exc.ToString(), switchTab: false);
+                return;
+            }
+            finally
+            {
+                running.Dispose();
+                running = null;
+                busy = false;
+                SetEnabled(true);
+            }
+
+            var next = SignInPolicy.After(target, operation, result, alreadyRetried: false);
+            if (next.RetryRefresh)
+            {
+                // Once: RefreshAsync shows its own answer, and offers the button again
+                // (for another click, never by itself) if sqlsc still asks for a sign-in.
+                HideSignIn();
+                await RefreshAsync();
+                return;
+            }
+
+            if (next.OfferSignIn)
+            {
+                signInTarget = target;
+                signInOperation = operation;
+                SignInButton.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                HideSignIn();
+            }
+
+            Say(next.Message);
+            if (!SignInPolicy.Succeeded(result) && !string.IsNullOrEmpty(result.ErrorMessage))
+            {
+                ShowOutput(result.ErrorMessage, switchTab: false);
             }
         }
 
