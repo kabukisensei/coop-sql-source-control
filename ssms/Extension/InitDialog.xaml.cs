@@ -41,7 +41,7 @@ namespace CoopSqlSourceControl
             InitializeComponent();
             this.runner = runner;
             this.browseStart = browseStart;
-            Title = InitPlan.Title;
+            Title = InitPlan.Title + "...";
             LocalOnlyText.Text = InitPlan.LocalOnlyText;
             ExistingText.Text = InitPlan.ExistingRepoText;
 
@@ -52,6 +52,9 @@ namespace CoopSqlSourceControl
             DatabaseBox.IsReadOnly = fromObjectExplorer;
             TargetBox.Text = InitPlan.DefaultTargetName;
             KindBox.ItemsSource = TargetKinds.All;
+            LocksWhyText.Text = InitPlan.CheckoutDatabaseText;
+            LocksKindBox.ItemsSource = TargetKinds.ForCheckouts;
+            LocksKindBox.SelectedItem = TargetKinds.Find(TargetKinds.AzureSql);
 
             ServerBox.TextChanged += OnServerChanged;
             DatabaseBox.TextChanged += OnAnswerChanged;
@@ -59,6 +62,9 @@ namespace CoopSqlSourceControl
             KindBox.SelectionChanged += OnKindChanged;
             GitBox.Checked += OnAnswerChanged;
             GitBox.Unchecked += OnAnswerChanged;
+            LocksServerBox.TextChanged += OnAnswerChanged;
+            LocksDatabaseBox.TextChanged += OnAnswerChanged;
+            LocksKindBox.SelectionChanged += OnAnswerChanged;
 
             ready = true;
             InferKind();
@@ -170,6 +176,10 @@ namespace CoopSqlSourceControl
             var offerGit = FolderBox.Text.Trim().Length > 0 && !folderInGit && !folderHasConfig;
             GitBox.Visibility = offerGit ? Visibility.Visible : Visibility.Collapsed;
             var kind = KindBox.SelectedItem as TargetKind;
+            // The checkout database's boxes are for a kind that cannot hold the checkout table;
+            // for any other kind they are hidden and what they hold is not used.
+            var needsLocks = kind != null && !kind.Tables;
+            var locksKind = LocksKindBox.SelectedItem as TargetKind;
             plan = InitPlan.Build(
                 new InitRequest
                 {
@@ -179,8 +189,14 @@ namespace CoopSqlSourceControl
                     Kind = kind == null ? null : kind.Name,
                     Folder = FolderBox.Text,
                     CreateGitRepo = offerGit && GitBox.IsChecked == true,
+                    LocksServer = needsLocks ? LocksServerBox.Text : null,
+                    LocksDatabase = needsLocks ? LocksDatabaseBox.Text : null,
+                    LocksKind = needsLocks && locksKind != null ? locksKind.Name : null,
                 },
                 path => folderHasConfig);
+            LocksGroup.Visibility = needsLocks && plan.Action != InitAction.OpenExisting ? Visibility.Visible : Visibility.Collapsed;
+            WarningText.Text = plan.Warning ?? string.Empty;
+            WarningText.Visibility = plan.Warning == null ? Visibility.Collapsed : Visibility.Visible;
 
             PrimaryButton.Content = plan.PrimaryButton;
             PrimaryButton.IsEnabled = plan.Action != InitAction.Invalid;
@@ -195,9 +211,12 @@ namespace CoopSqlSourceControl
             // async void: an exception escaping here would reach SSMS's dispatcher.
             try
             {
+                var displayedAction = plan.Action;
                 ReadFolder(); // the folder may have changed on disk since it was chosen
                 Recompute();
-                if (plan.Action == InitAction.Invalid)
+                // An "Open it" click must never initialize a folder whose config disappeared.
+                // Let the person see the new plan and any checkout warning first.
+                if (plan.Action == InitAction.Invalid || plan.Action != displayedAction)
                 {
                     return;
                 }
@@ -256,7 +275,11 @@ namespace CoopSqlSourceControl
 
         private void SetRunning(bool isRunning)
         {
-            foreach (var control in new Control[] { ServerBox, DatabaseBox, TargetBox, KindBox, BrowseButton, GitBox, PrimaryButton })
+            foreach (var control in new Control[]
+            {
+                ServerBox, DatabaseBox, TargetBox, KindBox, BrowseButton, GitBox, PrimaryButton,
+                LocksServerBox, LocksDatabaseBox, LocksKindBox,
+            })
             {
                 control.IsEnabled = !isRunning;
             }

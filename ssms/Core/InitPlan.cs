@@ -35,6 +35,17 @@ namespace CoopSqlSourceControl.Core
 
         /// <summary>Also run `git init` there (the box is only offered for a folder outside any repository).</summary>
         public bool CreateGitRepo { get; set; }
+
+        /// <summary>
+        /// The shared checkout database, for a kind that cannot hold the checkout table
+        /// itself: its server and database (both, or neither) and its kind (Azure SQL when
+        /// left out). Optional: left empty, the plan carries a warning instead.
+        /// </summary>
+        public string LocksServer { get; set; }
+
+        public string LocksDatabase { get; set; }
+
+        public string LocksKind { get; set; }
     }
 
     /// <summary>
@@ -65,6 +76,17 @@ namespace CoopSqlSourceControl.Core
         public const string ExistingRepoText =
             "This folder already has an sqlsc.yml, so there is nothing to initialize. Open it to use that repo.";
 
+        /// <summary>The one sentence over the dialog's "Shared checkout database" boxes.</summary>
+        public const string CheckoutDatabaseText =
+            "This database cannot hold the table that records the team's checkouts, so choose a shared database or configure one later.";
+
+        // Mirrors sqlsc init's warning in cli.py. The Python tests compare the complete message.
+        private const string CheckoutWarningFormat =
+            "No checkout database is configured: a {0} cannot hold the checkout table. "
+            + "`sqlsc status` and Refresh work, but Commit will be blocked until `locks: target:` in sqlsc.yml "
+            + "names an Azure SQL, SQL Server or Fabric Warehouse target the whole team can reach "
+            + "(see *Checkout and check-in* in the README).";
+
         // What YAML reads as true, false or nothing rather than as a name. sqlsc writes the
         // target's name into sqlsc.yml as it is, so one of these would not come back as a name.
         private static readonly string[] YamlWords = { "true", "false", "yes", "no", "on", "off", "null" };
@@ -72,13 +94,22 @@ namespace CoopSqlSourceControl.Core
         // Checked here, as text, so that joining the folder and the file name can never throw.
         private static readonly char[] NotInAPath = { '<', '>', '|', '"', '*', '?' };
 
-        private InitPlan(InitAction action, string problem, string configPath, IList<string> arguments)
+        private InitPlan(InitAction action, string problem, string configPath, IList<string> arguments, string warning)
         {
             Action = action;
             Problem = problem;
             ConfigPath = configPath;
             Arguments = arguments;
+            Warning = warning;
         }
+
+        /// <summary>
+        /// What `sqlsc init` will also say, shown before Initialize is clicked: the kind
+        /// cannot hold the checkout table and no checkout database was named, so status and
+        /// Refresh will work and Commit will be blocked. Null when there is nothing to warn
+        /// about. Never a reason not to initialize.
+        /// </summary>
+        public string Warning { get; }
 
         public InitAction Action { get; }
 
@@ -128,7 +159,7 @@ namespace CoopSqlSourceControl.Core
                 return Invalid("Choose the folder of the repo.", null);
             }
 
-            if (HasControlCharacter(folder))
+            if (HasControlCharacter(request.Folder))
             {
                 return Invalid(ControlCharacterProblem("folder"), null);
             }
@@ -146,7 +177,7 @@ namespace CoopSqlSourceControl.Core
             var configPath = Path.Combine(folder, ConfigName);
             if (fileExists != null && fileExists(configPath))
             {
-                return new InitPlan(InitAction.OpenExisting, null, configPath, NoArguments());
+                return new InitPlan(InitAction.OpenExisting, null, configPath, NoArguments(), null);
             }
 
             var server = (request.Server ?? string.Empty).Trim();
@@ -157,7 +188,7 @@ namespace CoopSqlSourceControl.Core
                 return Invalid("Type the server's name.", configPath);
             }
 
-            if (HasControlCharacter(server))
+            if (HasControlCharacter(request.Server))
             {
                 return Invalid(ControlCharacterProblem("server name"), configPath);
             }
@@ -167,19 +198,19 @@ namespace CoopSqlSourceControl.Core
                 return Invalid("Type the database's name.", configPath);
             }
 
-            if (HasControlCharacter(database))
+            if (HasControlCharacter(request.Database))
             {
                 return Invalid(ControlCharacterProblem("database name"), configPath);
             }
 
-            var nameProblem = TargetNameProblem(target);
+            var nameProblem = HasControlCharacter(request.TargetName) ? ControlCharacterProblem("target name") : TargetNameProblem(target);
             if (nameProblem != null)
             {
                 return Invalid(nameProblem, configPath);
             }
 
             var kind = TargetKinds.Find(request.Kind);
-            if (kind == null)
+            if (kind == null || HasControlCharacter(request.Kind))
             {
                 return Invalid("Choose the kind of database.", configPath);
             }
@@ -197,12 +228,51 @@ namespace CoopSqlSourceControl.Core
                 arguments.Add(TargetKinds.Entra);
             }
 
+            // The shared checkout database: both of its names, or neither.
+            if (HasControlCharacter(request.LocksServer) || HasControlCharacter(request.LocksDatabase) || HasControlCharacter(request.LocksKind))
+            {
+                return Invalid(ControlCharacterProblem("checkout database setting"), configPath);
+            }
+
+            var locksServer = (request.LocksServer ?? string.Empty).Trim();
+            var locksDatabase = (request.LocksDatabase ?? string.Empty).Trim();
+            string warning = null;
+            if (locksServer.Length > 0 || locksDatabase.Length > 0)
+            {
+                if (locksServer.Length == 0 || locksDatabase.Length == 0)
+                {
+                    return Invalid("A shared checkout database needs both its server and its database (or leave both empty).", configPath);
+                }
+
+                if (target == "checkout-locks")
+                {
+                    return Invalid("Choose a different working target name. The shared checkout database uses checkout-locks.", configPath);
+                }
+
+                var locksKind = TargetKinds.Find(string.IsNullOrWhiteSpace(request.LocksKind) ? TargetKinds.AzureSql : request.LocksKind);
+                if (locksKind == null || !locksKind.Tables)
+                {
+                    return Invalid("Choose a kind for the checkout database that can hold a table.", configPath);
+                }
+
+                arguments.Add("--locks-server");
+                arguments.Add(locksServer);
+                arguments.Add("--locks-database");
+                arguments.Add(locksDatabase);
+                arguments.Add("--locks-kind");
+                arguments.Add(locksKind.Name);
+            }
+            else if (!kind.Tables)
+            {
+                warning = string.Format(CheckoutWarningFormat, kind.Label);
+            }
+
             if (request.CreateGitRepo)
             {
                 arguments.Add("--git-init");
             }
 
-            return new InitPlan(InitAction.Initialize, null, configPath, arguments.AsReadOnly());
+            return new InitPlan(InitAction.Initialize, null, configPath, arguments.AsReadOnly(), warning);
         }
 
         /// <summary>
@@ -263,7 +333,7 @@ namespace CoopSqlSourceControl.Core
 
         private static InitPlan Invalid(string problem, string configPath)
         {
-            return new InitPlan(InitAction.Invalid, problem, configPath, NoArguments());
+            return new InitPlan(InitAction.Invalid, problem, configPath, NoArguments(), null);
         }
 
         private static IList<string> NoArguments()

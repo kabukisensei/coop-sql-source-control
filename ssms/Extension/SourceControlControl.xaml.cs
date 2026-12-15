@@ -33,6 +33,10 @@ namespace CoopSqlSourceControl
         private string signInTarget;
         private string signInOperation;
 
+        // Set while the checkouts banner says Azure needs a sign-in for the checkout database:
+        // the Sign in to Azure button stays offered for it as long as the banner stands.
+        private string checkoutsSignInTarget;
+
         public SourceControlControl()
         {
             InitializeComponent();
@@ -360,6 +364,7 @@ namespace CoopSqlSourceControl
             }
 
             var target = Target;
+            HideCheckouts();
             var result = await RunAsync("Comparing " + target.Name + " with the repo…", t => client.StatusAsync(target.Name, t), operation: Operations.Refresh);
             if (result == null)
             {
@@ -371,12 +376,90 @@ namespace CoopSqlSourceControl
             LocksGrid.ItemsSource = LockInfo.ListFrom(result.Json, "locks");
             // An incomplete comparison is not a match, whatever the changes list holds (#114).
             var details = StatusReport.Details(result.Json);
+            var checkouts = StatusReport.Checkouts(result.Json);
+            var banner = CheckoutsBanner.For(checkouts);
+            if (banner != null && checkouts.Message != null)
+            {
+                // Keep the precise configuration or sign-in error available alongside
+                // the comparison details, even when the banner gives a shorter prompt.
+                details += (details.Length == 0 ? string.Empty : "\n") + checkouts.Message;
+            }
+
             if (details.Length > 0)
             {
                 ShowOutput(details, switchTab: false);
             }
 
             Say(StatusReport.Describe(target.Name, result.Json));
+            ShowCheckouts(banner);
+        }
+
+        // --- checkouts banner ---------------------------------------------------------------
+
+        /// <summary>
+        /// Shows, after a Refresh, why the checkouts could not be read (CheckoutsBanner in
+        /// Core decides what): before the user tries to Commit, not after. The window only
+        /// tells. Whether a commit is allowed stays with sqlsc; nothing here offers
+        /// `--force`, and sqlsc.yml is never edited from here.
+        /// </summary>
+        private void ShowCheckouts(CheckoutsBanner banner)
+        {
+            if (banner == null)
+            {
+                HideCheckouts();
+                return;
+            }
+
+            CheckoutsText.Text = banner.Text;
+            CopyExampleButton.Visibility = banner.OffersCopyExample ? Visibility.Visible : Visibility.Collapsed;
+            CheckoutsPanel.Visibility = Visibility.Visible;
+            checkoutsSignInTarget = banner.SignInTarget;
+            OfferCheckoutsSignIn();
+        }
+
+        private void HideCheckouts()
+        {
+            if (checkoutsSignInTarget != null)
+            {
+                HideSignIn();
+            }
+
+            CheckoutsPanel.Visibility = Visibility.Collapsed;
+            CheckoutsText.Text = string.Empty;
+            checkoutsSignInTarget = null;
+        }
+
+        /// <summary>
+        /// Puts the Sign in to Azure button up for the checkout database while the banner
+        /// asks for it, unless a command has just asked for a sign-in of its own. The
+        /// sign-in is offered as a Refresh, so a verified sign-in is followed by one Refresh
+        /// and nothing else (SignInPolicy).
+        /// </summary>
+        private void OfferCheckoutsSignIn()
+        {
+            if (checkoutsSignInTarget == null || signInTarget != null)
+            {
+                return;
+            }
+
+            signInTarget = checkoutsSignInTarget;
+            signInOperation = Operations.Refresh;
+            SignInButton.Visibility = Visibility.Visible;
+        }
+
+        private void OnCopyCheckoutsExample(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                Clipboard.SetText(CheckoutsBanner.ExampleYaml.Replace("\n", Environment.NewLine));
+                Say("Copied the checkout example. Merge it into sqlsc.yml and fill in the server and database.");
+            }
+            catch (Exception exc) when (!(exc is OutOfMemoryException))
+            {
+                // The clipboard can be held by another program; the example is still readable.
+                ShowOutput(CheckoutsBanner.ExampleYaml);
+                Say("The clipboard could not be used; the example for sqlsc.yml is in Output.");
+            }
         }
 
         // --- changes tab -----------------------------------------------------------------
@@ -752,7 +835,20 @@ namespace CoopSqlSourceControl
                 var result = await action(running.Token);
                 if (result.Ok || (acceptFailure && result.Json != null && result.ErrorKind == null))
                 {
+                    OfferCheckoutsSignIn();
                     return result;
+                }
+
+                // A failed or cancelled command need not invalidate the last comparison.
+                // Only a newer authentication result supersedes its sign-in offer.
+                if (SignInPolicy.OffersSignIn(result.ErrorKind) || result.ErrorKind == ErrorKinds.DatabaseAccessDenied
+                    || result.ErrorKind == ErrorKinds.AzureCliUnavailable)
+                {
+                    ClearCheckoutSignInOffer();
+                }
+                else
+                {
+                    OfferCheckoutsSignIn();
                 }
 
                 if (result.ErrorKind == "cancelled")
@@ -779,6 +875,7 @@ namespace CoopSqlSourceControl
             {
                 // Every button handler is async void: an exception escaping it would
                 // reach SSMS's dispatcher and can take the whole IDE down.
+                ClearCheckoutSignInOffer();
                 Say("The add-in hit an unexpected error; details are in Output.");
                 ShowOutput(exc.ToString(), switchTab: false);
                 return null;
@@ -817,6 +914,15 @@ namespace CoopSqlSourceControl
             signInOperation = null;
         }
 
+        // A newer failure supersedes the checkout banner's sign-in instructions.
+        private void ClearCheckoutSignInOffer()
+        {
+            if (checkoutsSignInTarget != null)
+            {
+                HideCheckouts();
+            }
+        }
+
         /// <summary>
         /// Runs `sqlsc sign-in` for the target the offer was about, then does what
         /// SignInPolicy says: Refresh once when Refresh is what failed, and otherwise only
@@ -847,6 +953,7 @@ namespace CoopSqlSourceControl
             catch (Exception exc) when (!(exc is OutOfMemoryException))
             {
                 // async void: an exception escaping here would reach SSMS's dispatcher.
+                ClearCheckoutSignInOffer();
                 HideSignIn();
                 Say("The add-in hit an unexpected error; details are in Output.");
                 ShowOutput(exc.ToString(), switchTab: false);
@@ -879,6 +986,7 @@ namespace CoopSqlSourceControl
             else
             {
                 HideSignIn();
+                ClearCheckoutSignInOffer();
             }
 
             Say(next.Message);
@@ -907,7 +1015,7 @@ namespace CoopSqlSourceControl
             foreach (var button in new[]
             {
                 RefreshButton, CommitButton, GetLatestButton, DiffButton, CheckoutButton, CheckinButton, TrackRowsButton,
-                LockCheckinButton, UndoCheckoutButton, ForceReleaseButton, InitButton,
+                LockCheckinButton, UndoCheckoutButton, ForceReleaseButton, InitButton, CopyExampleButton,
             })
             {
                 button.IsEnabled = enabled;
@@ -941,6 +1049,7 @@ namespace CoopSqlSourceControl
         {
             ChangesGrid.ItemsSource = null;
             LocksGrid.ItemsSource = null;
+            HideCheckouts(); // what was said about the checkouts belonged to those rows
         }
 
         private void ShowOutput(string text, bool switchTab = true)

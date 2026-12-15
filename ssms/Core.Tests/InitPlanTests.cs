@@ -189,7 +189,17 @@ namespace CoopSqlSourceControl.Core.Tests
                 Assert.True(ours != null, "config.py has the kind " + kind.Name + ", which TargetKinds does not list");
                 Assert.Equal(kind.Label, ours.Label);
                 Assert.Equal(kind.DefaultAuth, ours.DefaultAuth);
+                Assert.True(kind.Tables == ours.Tables, kind.Name + ": `tables` is " + kind.Tables + " in config.py");
             }
+        }
+
+        [Fact]
+        public void ACheckoutDatabaseCanOnlyBeAKindThatHoldsTables()
+        {
+            Assert.Equal(new[] { "fabric_lakehouse", "synapse_serverless" }, TargetKinds.All.Where(kind => !kind.Tables).Select(kind => kind.Name));
+            Assert.Equal(TargetKinds.All.Where(kind => kind.Tables).Select(kind => kind.Name), TargetKinds.ForCheckouts.Select(kind => kind.Name));
+            Assert.Contains(TargetKinds.Find("azure_sql"), TargetKinds.ForCheckouts);
+            Assert.DoesNotContain(TargetKinds.Find("synapse_serverless"), TargetKinds.ForCheckouts);
         }
 
         [Theory]
@@ -604,6 +614,206 @@ namespace CoopSqlSourceControl.Core.Tests
             Assert.Equal(InitAction.Invalid, plan.Action);
             Assert.NotNull(plan.Problem);
             Assert.Empty(plan.Arguments);
+        }
+
+        // --- a shared checkout database, for a kind that cannot hold the checkout table -----------
+
+        private const string LocksServer = "<server>.database.windows.net";
+
+        private static InitRequest Serverless()
+        {
+            return new InitRequest
+            {
+                Server = "<workspace>-ondemand.sql.azuresynapse.net",
+                Database = "<database>",
+                TargetName = "dev",
+                Kind = "synapse_serverless",
+                Folder = Folder,
+            };
+        }
+
+        [Theory]
+        [InlineData("synapse_serverless", "Synapse serverless SQL pool")]
+        [InlineData("fabric_lakehouse", "Fabric Lakehouse SQL endpoint")]
+        public void AKindThatCannotHoldCheckoutsIsInitializedWithAWarning(string kind, string label)
+        {
+            var request = Serverless();
+            request.Kind = kind;
+            var plan = NewRepo(request);
+            Assert.Equal(InitAction.Initialize, plan.Action);
+            Assert.Null(plan.Problem);
+            Assert.Equal(
+                "No checkout database is configured: a " + label + " cannot hold the checkout table. `sqlsc status` and Refresh work, "
+                    + "but Commit will be blocked until `locks: target:` in sqlsc.yml names an Azure SQL, SQL Server or Fabric "
+                    + "Warehouse target the whole team can reach (see *Checkout and check-in* in the README).",
+                plan.Warning);
+            Assert.DoesNotContain("--locks-server", plan.Arguments);
+            Assert.DoesNotContain("--locks-database", plan.Arguments);
+            Assert.DoesNotContain("--locks-kind", plan.Arguments);
+        }
+
+        [Fact]
+        public void AKindThatHoldsTablesHasNoWarning()
+        {
+            foreach (var kind in TargetKinds.All.Where(kind => kind.Tables))
+            {
+                var plan = NewRepo(Request(kind.Name));
+                Assert.Equal(InitAction.Initialize, plan.Action);
+                Assert.Null(plan.Warning);
+                Assert.DoesNotContain("--locks-server", plan.Arguments);
+            }
+        }
+
+        [Fact]
+        public void AFilledInCheckoutDatabaseBecomesTheLocksArgumentsAndNoWarning()
+        {
+            var request = Serverless();
+            request.LocksServer = " " + LocksServer + " ";
+            request.LocksDatabase = " <checkout database> ";
+            var plan = NewRepo(request);
+            Assert.Equal(InitAction.Initialize, plan.Action);
+            Assert.Null(plan.Warning);
+            Assert.Equal(
+                new[]
+                {
+                    "init", "--target", "dev", "--kind", "synapse_serverless", "--server", "<workspace>-ondemand.sql.azuresynapse.net",
+                    "--database", "<database>", "--auth", "entra",
+                    "--locks-server", LocksServer, "--locks-database", "<checkout database>", "--locks-kind", "azure_sql",
+                },
+                plan.Arguments);
+            Assert.EndsWith(" --locks-server " + LocksServer + " --locks-database \"<checkout database>\" --locks-kind azure_sql", plan.CommandText);
+        }
+
+        [Fact]
+        public void TheCheckoutDatabasesKindIsPassedAndGitInitStaysLast()
+        {
+            var request = Serverless();
+            request.LocksServer = "<server>,1433";
+            request.LocksDatabase = "Team Checkouts";
+            request.LocksKind = "sql_server";
+            request.CreateGitRepo = true;
+            var arguments = NewRepo(request).Arguments;
+            Assert.Equal("sql_server", arguments[arguments.IndexOf("--locks-kind") + 1]);
+            Assert.Equal("Team Checkouts", arguments[arguments.IndexOf("--locks-database") + 1]);
+            Assert.Equal("--git-init", arguments.Last());
+            Assert.DoesNotContain("--locks-auth", arguments);
+            Assert.DoesNotContain("--force", arguments);
+        }
+
+        [Theory]
+        [InlineData("<server>.database.windows.net", "")]
+        [InlineData("<server>.database.windows.net", "   ")]
+        [InlineData("<server>.database.windows.net", null)]
+        [InlineData("", "<checkout database>")]
+        [InlineData(null, "<checkout database>")]
+        public void HalfACheckoutDatabaseIsRefused(string server, string database)
+        {
+            var request = Serverless();
+            request.LocksServer = server;
+            request.LocksDatabase = database;
+            var plan = NewRepo(request);
+            Assert.Equal(InitAction.Invalid, plan.Action);
+            Assert.Contains("both its server and its database", plan.Problem);
+            Assert.Empty(plan.Arguments);
+            Assert.Null(plan.Warning);
+        }
+
+        [Theory]
+        [InlineData("synapse_serverless")]
+        [InlineData("fabric_lakehouse")]
+        [InlineData("oracle")]
+        public void ACheckoutDatabaseOfAKindThatCannotHoldATableIsRefused(string locksKind)
+        {
+            var request = Serverless();
+            request.LocksServer = LocksServer;
+            request.LocksDatabase = "<checkout database>";
+            request.LocksKind = locksKind;
+            var plan = NewRepo(request);
+            Assert.Equal(InitAction.Invalid, plan.Action);
+            Assert.Contains("can hold a table", plan.Problem);
+            Assert.Empty(plan.Arguments);
+        }
+
+        [Fact]
+        public void TheCheckoutDatabasesNamesAreCheckedLikeEveryOtherValue()
+        {
+            foreach (var bad in new[] { "\n", "\r", "\t", "\0", "\u2028" })
+            {
+                var withServer = Serverless();
+                withServer.LocksServer = "example" + bad + "locks";
+                withServer.LocksDatabase = "<checkout database>";
+                var withDatabase = Serverless();
+                withDatabase.LocksServer = LocksServer;
+                withDatabase.LocksDatabase = "Check" + bad + "outs";
+                foreach (var request in new[] { withServer, withDatabase })
+                {
+                    var plan = NewRepo(request);
+                    Assert.Equal(InitAction.Invalid, plan.Action);
+                    Assert.Contains("control character", plan.Problem);
+                    Assert.Empty(plan.Arguments);
+                }
+            }
+        }
+
+        [Fact]
+        public void TheWorkingTargetCannotBeReplacedByTheDefaultCheckoutTarget()
+        {
+            var request = Serverless();
+            request.TargetName = " checkout-locks ";
+            Assert.Equal(InitAction.Initialize, NewRepo(request).Action);
+            request.LocksServer = LocksServer;
+            request.LocksDatabase = "<checkout database>";
+            var plan = NewRepo(request);
+            Assert.Equal(InitAction.Invalid, plan.Action);
+            Assert.Contains("checkout-locks", plan.Problem);
+            Assert.Empty(plan.Arguments);
+            Assert.Equal(InitAction.OpenExisting, InitPlan.Build(request, path => true).Action);
+        }
+
+        [Fact]
+        public void TrimmingDoesNotHideControlCharacters()
+        {
+            foreach (var change in new Action<InitRequest>[]
+            {
+                r => r.Server += "\r",
+                r => r.Database += "\n",
+                r => r.TargetName += "\t",
+                r => r.Kind += "\n",
+                r => r.Folder += "\t",
+                r => r.LocksServer += "\n",
+                r => r.LocksDatabase += "\r",
+                r => r.LocksKind = "azure_sql\t",
+            })
+            {
+                var request = Serverless();
+                request.LocksServer = LocksServer;
+                request.LocksDatabase = "<checkout database>";
+                change(request);
+                Assert.Equal(InitAction.Invalid, NewRepo(request).Action);
+            }
+        }
+
+        [Fact]
+        public void ACheckoutDatabaseBesideAKindThatHoldsTablesIsPassedToo()
+        {
+            // sqlsc allows it (a team where everyone has their own dev database); the dialog only shows the boxes for a kind that needs them.
+            var request = Request();
+            request.LocksServer = LocksServer;
+            request.LocksDatabase = "<checkout database>";
+            var plan = NewRepo(request);
+            Assert.Equal(InitAction.Initialize, plan.Action);
+            Assert.Contains("--locks-server", plan.Arguments);
+            Assert.Null(plan.Warning);
+        }
+
+        [Fact]
+        public void AnExistingRepoOrAnInvalidPlanCarriesNoWarning()
+        {
+            Assert.Null(InitPlan.Build(Serverless(), path => true).Warning);
+            var request = Serverless();
+            request.TargetName = "1dev";
+            Assert.Null(NewRepo(request).Warning);
+            Assert.Contains("cannot hold the table", InitPlan.CheckoutDatabaseText);
         }
 
         [Fact]

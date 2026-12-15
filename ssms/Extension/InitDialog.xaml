@@ -3,10 +3,12 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Initialize SQL Source Control"
         Width="640" SizeToContent="Height" ResizeMode="NoResize"
+        MaxHeight="{Binding Source={x:Static SystemParameters.WorkArea}, Path=Height}"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
         Closing="OnClosing">
   <!-- Thin on purpose: what the dialog will do is decided by InitPlan in Core, which is
        tested without SSMS. This file only lays the answers out. -->
+  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
   <StackPanel Margin="12">
     <Grid>
       <Grid.ColumnDefinitions>
@@ -55,6 +57,36 @@
               ToolTip="The folder is not inside a Git repository; this also runs git init in it (no commit, no remote)" />
     <TextBlock x:Name="ExistingText" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,0,0,8" FontWeight="SemiBold" />
 
+    <!-- Only for a kind that cannot hold the checkout table (a Lakehouse endpoint, Synapse serverless). -->
+    <GroupBox x:Name="LocksGroup" Header="Shared checkout database (optional)" Visibility="Collapsed"
+              Margin="0,0,0,8" Padding="6">
+      <StackPanel>
+        <TextBlock x:Name="LocksWhyText" TextWrapping="Wrap" Margin="0,0,0,6" />
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+          </Grid.ColumnDefinitions>
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+          </Grid.RowDefinitions>
+          <TextBlock Grid.Row="0" Grid.Column="0" Text="Server" VerticalAlignment="Center" Margin="0,0,10,6" />
+          <TextBox x:Name="LocksServerBox" Grid.Row="0" Grid.Column="1" Margin="0,0,0,6"
+                   AutomationProperties.Name="Checkout database server" />
+          <TextBlock Grid.Row="1" Grid.Column="0" Text="Database" VerticalAlignment="Center" Margin="0,0,10,6" />
+          <TextBox x:Name="LocksDatabaseBox" Grid.Row="1" Grid.Column="1" Margin="0,0,0,6"
+                   AutomationProperties.Name="Checkout database name" />
+          <TextBlock Grid.Row="2" Grid.Column="0" Text="Kind" VerticalAlignment="Center" Margin="0,0,10,0" />
+          <ComboBox x:Name="LocksKindBox" Grid.Row="2" Grid.Column="1" DisplayMemberPath="Label"
+                    AutomationProperties.Name="Kind of checkout database" />
+        </Grid>
+      </StackPanel>
+    </GroupBox>
+    <!-- What sqlsc init will also say: status works, Commit is blocked until a checkout database is configured. -->
+    <TextBlock x:Name="WarningText" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,0,0,8" />
+
     <TextBlock Text="The command that will run" Margin="0,0,0,2" />
     <TextBox x:Name="CommandBox" IsReadOnly="True" TextWrapping="Wrap" FontFamily="Consolas" FontSize="12"
              MinHeight="36" Margin="0,0,0,8" AutomationProperties.Name="The command that will run" />
@@ -71,4 +103,5 @@
       <Button x:Name="CancelButton" Content="Cancel" IsCancel="True" MinWidth="70" Padding="8,2" />
     </StackPanel>
   </StackPanel>
+  </ScrollViewer>
 </Window>

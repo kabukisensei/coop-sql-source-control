@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
 from coop_sqlsc import cli as cli_mod
@@ -45,6 +46,73 @@ def test_each_mirrored_kind_has_the_label_and_default_auth_of_config_py():
         assert label == config.KINDS[name]["label"], name
         assert default_auth == config.KINDS[name]["default_auth"], name
         assert default_auth in config.AUTH_MODES
+
+
+def test_each_mirrored_kind_has_the_tables_flag_of_config_py():
+    """`tables` False is what makes the dialog offer a shared checkout database, and what
+    keeps such a kind out of the list of kinds a checkout database can be."""
+    mirrored = mirrored_kinds()
+    assert all(len(row) == 4 and row[3] in ("true", "false") for row in mirrored), mirrored
+    for name, _label, _auth, tables in mirrored:
+        assert (tables == "true") is config.KINDS[name]["tables"], name
+    assert [row[0] for row in mirrored if row[3] == "false"] == ["fabric_lakehouse", "synapse_serverless"]
+
+
+@pytest.mark.parametrize("kind", [name for name, caps in config.KINDS.items() if not caps["tables"]])
+def test_the_dialogs_command_with_a_checkout_database_is_one_sqlsc_accepts(tmp_path, kind):
+    """What InitPlan adds when the dialog's "Shared checkout database" boxes are filled in."""
+    path = tmp_path / "sqlsc.yml"
+    command = ["init", "--target", "dev", "--kind", kind, "--server", "<server>", "--database", "<database>"]
+    command += ["--auth", "entra", "--locks-server", "<server>.database.windows.net", "--locks-database", "<database>"]
+    command += ["--locks-kind", "azure_sql", "--git-init"]
+    result = run("--json", "--config", str(path), *command)
+    assert result.exit_code == 0, result.output
+    done = json.loads(result.stdout)
+    assert done["locks_target"] == "checkout-locks" and "warnings" not in done
+    loaded = config.load(config_path=path)
+    assert loaded.lock_target == "checkout-locks" and loaded.target().kind == kind
+    checkout = loaded.target(loaded.lock_target)
+    assert (checkout.kind, checkout.server, checkout.database) == (
+        "azure_sql",
+        "<server>.database.windows.net",
+        "<database>",
+    )
+
+
+def test_the_dialogs_warning_says_what_init_says():
+    """The dialog shows the warning before Initialize is clicked; `init` prints it after.
+    One is C# and one is Python, so the sentence is held to the same words here."""
+    plan = (SSMS_CORE / "InitPlan.cs").read_text(encoding="utf-8")
+    declaration = plan.split("private const string CheckoutWarningFormat =", 1)[1].split(";", 1)[0]
+    template = "".join(re.findall(r'"([^"]*)"', declaration))
+    for kind, caps in config.KINDS.items():
+        if not caps["tables"]:
+            assert [template.format(caps["label"])] == cli_mod._init_warnings(Path("unused"), "dev", kind, "")
+
+
+def test_copy_example_is_valid_checkout_yaml_with_placeholders(tmp_path):
+    source = (SSMS_CORE / "CheckoutsBanner.cs").read_text(encoding="utf-8")
+    declaration = source.split("public const string ExampleYaml =", 1)[1].split(";", 1)[0]
+    example = "".join(json.loads(literal) for literal in re.findall(r'"[^"]*"', declaration))
+    snippet = yaml.safe_load(example)
+    assert snippet == {
+        "locks": {"target": "checkout-locks"},
+        "targets": {
+            "checkout-locks": {
+                "kind": "azure_sql",
+                "server": "<server>.database.windows.net",
+                "database": "<database>",
+                "auth": "entra",
+            }
+        },
+    }
+    snippet["target"] = "dev"
+    snippet["targets"]["dev"] = {"kind": "synapse_serverless", "server": "<server>", "database": "<database>"}
+    path = tmp_path / "sqlsc.yml"
+    path.write_text(yaml.safe_dump(snippet), encoding="utf-8")
+    loaded = config.load(config_path=path)
+    assert loaded.target().name == "dev"
+    assert loaded.target(loaded.lock_target).kind == "azure_sql"
 
 
 def run(*args: str):
@@ -155,6 +223,7 @@ def test_the_xaml_is_well_formed_and_agrees_with_its_code_behind(xaml):
         assert re.search(rf"\bvoid {handler}\(object sender, ", code), f"{xaml.name} names {handler}, which is missing"
 
     used = set(CONTROL_USE.findall(code))
+    used.update(re.findall(r"\b(\w+(?:Panel|Group))\.Visibility\b", code))
     assert used, "no control was found in the code-behind; has the pattern stopped matching?"
     assert used <= named, f"{xaml.name} does not name {sorted(used - named)}"
 
