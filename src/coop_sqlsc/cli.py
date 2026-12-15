@@ -202,6 +202,13 @@ def main(ctx: click.Context, as_json: bool, config_path: Path | None) -> None:
 )
 @click.option("--force", is_flag=True, help="Overwrite an existing sqlsc.yml.")
 @click.option("--sqlproj", "with_sqlproj", is_flag=True, help="Also write a SQL project for a compile check.")
+@click.option(
+    "--git-init",
+    "git_init",
+    is_flag=True,
+    help="Also run `git init` in the repo folder when it is not inside a Git repository yet "
+    "(no commit, no remote, no settings).",
+)
 @click.pass_obj
 def init(
     opts: Opts,
@@ -218,6 +225,7 @@ def init(
     exclude_schemas: tuple[str, ...],
     force: bool,
     with_sqlproj: bool,
+    git_init: bool,
 ) -> None:
     """Link this repo to a database by writing sqlsc.yml."""
     path = (opts.config_path or Path.cwd() / config_mod.CONFIG_NAME).resolve()
@@ -276,6 +284,20 @@ def init(
     project = None
     if with_sqlproj:
         project, _ = _write_sqlproj(opts, config_mod.load(config_path=path), target_name, force=force)
+    # Last, so that everything init writes is on disk whatever git does: a missing git
+    # leaves a finished setup that only lacks its repository.
+    git_initialized, git_root = False, None
+    if git_init:
+        try:
+            git_initialized, git_root = git_ops.init_repo(path.parent)
+        except git_ops.GitError as exc:
+            missing = isinstance(exc.__cause__, FileNotFoundError)
+            fail(
+                opts,
+                "git",
+                f"{path} was written, but `git init` was not run in {path.parent}: {str(exc).rstrip('.')}. "
+                + ("Install Git, then run `git init` in that folder." if missing else "Nothing else was changed."),
+            )
     emit(
         opts,
         {
@@ -286,12 +308,23 @@ def init(
             "target": target_name,
             **filters,
             **({"sqlproj": project} if project else {}),
+            # Only with --git-init: without the flag the document is what it always was.
+            **({"git_initialized": git_initialized} if git_init else {}),
         },
     )
     if not opts.as_json:
         console.print(f"[green]✓[/] Wrote {escape(str(path))}")
         if project:
             console.print(f"[green]✓[/] Wrote {escape(project)} (build it with `dotnet build`)")
+        if git_initialized:
+            console.print(
+                f"[green]✓[/] Made {escape(str(path.parent))} a Git repository (`git init`; nothing is committed)."
+            )
+        elif git_init:
+            console.print(
+                f"  {escape(str(path.parent))} is already inside a Git repository ({escape(str(git_root))}), "
+                "so `git init` was not run."
+            )
         console.print(f"  Object scripts will live in [bold]{escape(folder)}/[/]. Next: [bold]sqlsc status[/]")
 
 
