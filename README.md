@@ -43,6 +43,40 @@ Needs Python 3.10 to 3.13 and the ODBC Driver 18 for SQL Server
 
 ## Quick start
 
+### Set up a folder in SSMS
+
+In SSMS 22, right-click a user database in Object Explorer and choose
+**Initialize SQL Source Control...**. If the entry is missing, open **Tools >
+SQL Source Control** and use **Initialize SQL Source Control…** while no repo
+is open. The menu depends on SSMS internals and can disappear after an update.
+The [window button](ssms/README.md#setting-up-a-new-database) works wherever
+the add-in loads.
+
+Confirm the server, database, target name and kind. The menu fills in the
+server and database for you. The button lets you type them. Only a host ending
+in `.database.windows.net` preselects Azure SQL. Choose the repo folder with
+**Browse…**. For Synapse serverless or a Fabric Lakehouse SQL endpoint, you
+can also enter a [shared checkout database](#a-shared-checkout-database).
+
+Review the command and click **Initialize**. For Azure SQL with **Create a Git
+repo here** checked, the dialog runs the following command.
+
+```powershell
+sqlsc --json --config "<folder>\sqlsc.yml" init --target dev --kind azure_sql --server "<server>.database.windows.net" --database "<database>" --auth entra --git-init
+```
+
+Replace the placeholders with your values. `sqlsc init --git-init` writes the
+local setup files first and runs `git init` only if the folder is outside a Git
+repository. It creates no commit or remote. If Git is missing, `sqlsc.yml` is
+already on disk. Install Git and run `git init` in that folder. Omit
+`--git-init` to leave Git alone.
+
+Initialize makes no database connection. The add-in opens `sqlsc.yml` and
+runs **Refresh** afterward. If the folder already has `sqlsc.yml`, choose
+**Open it** to open and refresh the existing setup.
+
+### Start from a terminal
+
 ```powershell
 cd my-sql-repo
 sqlsc init --kind azure_sql --server myserver.database.windows.net --database Sales
@@ -442,18 +476,17 @@ need `locks: target:`. The `sqlsc` schema is never scripted or compared.
   shows them as *you (coop-agent)*, and your `checkin` commits and releases them,
   so you review the agent's change and check it in. The agent cannot take yours.
 
-Checkouts are optional. A team that never checks anything out loses nothing
-else: `commit` and `get-latest` still refuse to write over a change the other side
-made since the last sync (see *Which side changed*), and no lock table is created
-until the first `checkout`. Use them when two people are likely to edit the same
-object in the same week; skip them while a team is getting used to the files.
+Checking out an object is optional. Commit still needs to check whether
+someone else has it checked out. A reachable database with no lock table yet
+counts as having no checkouts. The usual protections against writing over
+changes since the last sync still apply (see *Which side changed*).
 
 ### A shared checkout database
 
-Some kinds of target cannot hold the checkout table: a Fabric Lakehouse SQL
-endpoint and a Synapse serverless SQL pool have no tables of their own to
-write. A repo that works on one of those needs a second target that only holds
-the checkouts, named under `locks:`:
+A Fabric Lakehouse SQL endpoint and a Synapse serverless SQL pool cannot
+hold the checkout table. Add a second target to `sqlsc.yml` and point
+`locks.target` at it. For example, this repo compares a Synapse database
+with the scripts and keeps checkouts in Azure SQL.
 
 ```yaml
 target: dev
@@ -473,15 +506,14 @@ locks:
 ```
 
 The checkout database can be an Azure SQL database, a SQL Server database, a
-Fabric SQL database or a Fabric Warehouse. Objects are still scripted from, and
-compared with, the working target (`dev` above); the checkout database is only
-asked who has what checked out.
+Fabric SQL database or a Fabric Warehouse. Scripting and comparison still use
+the working target (`dev` above).
 
-- **Everyone uses the same one.** Every teammate's `sqlsc.yml` has to name the
-  same server and database under `locks: target:`, and arrive at the same repo
-  scope (the origin URL, or `locks: repo:`; see above). Two checkout databases,
-  or two scopes, are two teams that cannot see each other's checkouts. Commit
-  `sqlsc.yml`, so that a clone has it.
+- **Everyone uses the same database and repo scope.** Commit `sqlsc.yml` so
+  every clone uses the same checkout server and database. By default sqlsc
+  uses the normalized Git origin URL as the scope. Without an origin it uses
+  the repo folder's name. Set `repo: <shared-scope>` under `locks:` if those
+  defaults differ between teammates.
 - **The first `sqlsc checkout` creates the table.** Nothing is created before
   that, and not by `init` or `status`. Whoever runs it first needs the right to
   create a schema and a table there (`sqlsc.ObjectLock`); after that, everyone
@@ -491,29 +523,41 @@ asked who has what checked out.
   checkouts could not be read. `sqlsc commit` then stops with "Not committed:
   Checkouts could not be read", because it cannot know whether a teammate has
   an object checked out.
-- **`--force` is not the fix.** `commit --force` commits without consulting
-  checkouts at all, for the rare case where that is what you mean. A team that
-  needs it every day has no checkout database: configure one.
+- **Fix the configuration or restore access before committing.** Avoid using
+  `commit --force` as a workaround. It skips the ownership check and can
+  commit objects a teammate has checked out.
 
-`sqlsc init` says so at the start. For a kind that cannot hold the table it
-writes a valid `sqlsc.yml` and warns (in text, and as `warnings` in `--json`)
-that no checkout database is configured. With `--locks-server` and
-`--locks-database` it writes the second target and the `locks:` lines above:
+If the working target cannot hold the table and you omit the checkout
+database, `sqlsc init` still succeeds and writes a valid `sqlsc.yml`. It
+prints a warning or includes it in the JSON `warnings` list. To write the
+second target and the `locks:` settings during setup, run the following
+command with your server and database names.
 
+```powershell
+sqlsc init --target dev --kind synapse_serverless --server "<workspace>-ondemand.sql.azuresynapse.net" --database "<database>" --locks-server "<server>.database.windows.net" --locks-database "<checkout database>"
 ```
-sqlsc init --target dev --kind synapse_serverless --server <workspace>-ondemand.sql.azuresynapse.net --database <database> --locks-server <server>.database.windows.net --locks-database <checkout database>
-```
 
-`--locks-kind` (default `azure_sql`) has to be a kind that holds tables,
-`--locks-auth` defaults the way `--auth` does, and `--locks-name` (default
-`checkout-locks`) is the target's name. The two of `--locks-server` and
-`--locks-database` go together. `init` connects to nothing and creates nothing
-in either database; the answer has `locks_target` in `--json`.
+Supply both `--locks-server` and `--locks-database`. The checkout target needs
+a distinct name (`--locks-name`, default `checkout-locks`) and a kind that holds
+tables (`--locks-kind`, default `azure_sql`). `--locks-auth` defaults to
+`windows` for SQL Server and `entra` for the other supported kinds. SQL
+authentication needs a `user` in the checkout target, which these flags cannot
+set. Configure that target in `sqlsc.yml` if it needs SQL authentication.
+`init` connects to neither database. With a checkout target configured,
+`sqlsc --json init` includes its name in `locks_target`.
 
-`sqlsc status --json` says where the checkouts stand in `checkouts`:
+On **Refresh**, the SSMS add-in shows checkout problems alongside the
+comparison. **Copy example** copies placeholder YAML for a missing setup.
+Merge the new entry into the existing `targets:` block, set `locks.target`
+and fill in the placeholders. The add-in leaves the file alone. If Azure
+requests a fresh sign-in for the checkout target, **Sign in to Azure** retries
+Refresh once after verification. If the database denies access, the banner
+shows the error without a sign-in button.
+
+`sqlsc --json status` includes a `checkouts` object like this one.
 
 ```json
-"checkouts": {"state": "not_configured", "lock_target": null, "message": "…"}
+{"checkouts": {"state": "not_configured", "lock_target": null, "message": "…"}}
 ```
 
 | `state` | Meaning |
@@ -524,11 +568,11 @@ in either database; the answer has `locks_target` in `--json`.
 | `access_denied` | It answered, and refused the sign-in or the read |
 | `sign_in_required` | Azure wants a fresh sign-in for it; `sqlsc sign-in --target <lock_target>` |
 
-`lock_target` is the target the checkouts are read from (the working target
-when `locks: target:` is not set), `message` is why they could not be read, and
-`code` is the Entra error code when Azure gave one. `warnings` still carries the
-same reason as text, and `commit` decides as it always has; `checkouts` only
-lets a caller act on the reason without reading text.
+`lock_target` names the configured target or the working target if it can
+hold the table. It is `null` when neither is available. `message` gives the
+sanitized reason for a failure and is `null` on success. `code` appears when
+Azure supplies an Entra error code. The existing `warnings` list still carries
+the text warning. Use `checkouts.state` to decide what action to offer.
 
 ### Who prepared a change
 

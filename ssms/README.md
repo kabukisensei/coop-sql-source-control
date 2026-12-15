@@ -81,11 +81,16 @@ Both open the same dialog. It asks for:
   open solution, else beside the repo opened last.
 - **Create a Git repo here**: offered only when the folder is not inside a Git
   repository. It adds `--git-init` (`git init`, with no commit and no remote).
+- **Shared checkout database (optional)** appears for a Synapse serverless SQL
+  pool or Fabric Lakehouse SQL endpoint. Neither can store the checkout table.
+  Enter both the shared server and database, then check the kind (Azure SQL
+  by default). If you leave both blank, the dialog warns before you initialize
+  that Refresh and `sqlsc status` work but Commit will be blocked.
 
 The dialog shows the exact command it will run, for example:
 
 ```
-sqlsc --json --config C:\Repos\Sales\sqlsc.yml init --target dev --kind azure_sql --server <server>.database.windows.net --database <database> --auth entra
+sqlsc --json --config "<folder>\sqlsc.yml" init --target dev --kind azure_sql --server "<server>.database.windows.net" --database "<database>" --auth entra
 ```
 
 `--auth entra` is added only for a kind whose sign-in is Entra by default
@@ -123,6 +128,25 @@ with that server and database filled in.
 
 For the entry to be there before anything of the add-in has been used, the
 add-in now loads when SSMS starts, in the background.
+
+## When Refresh cannot read checkouts
+
+You can still compare objects. The banner explains what needs attention
+before Commit. **Output** shows the details from sqlsc.
+
+- If checkouts are missing or misconfigured, click **Copy example**. Merge
+  the checkout target into the existing `targets:` block in `sqlsc.yml`, set
+  `locks.target` to its name and replace the placeholders. The button only
+  copies text. Share the same [checkout database and repo scope](../README.md#a-shared-checkout-database)
+  with your team, then click **Refresh**.
+- If the checkout database is unreachable or refuses access, check the
+  named target and the reported error. A permission denial has no sign-in
+  button.
+- If Azure needs a fresh sign-in, **Sign in to Azure** uses the checkout
+  target, which may differ from the selected database. After verification,
+  the window retries **Refresh** once. It never retries **Commit**.
+
+An older sqlsc without the `checkouts` field still shows its usual warnings.
 
 ## Signing in to Azure
 
