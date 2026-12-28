@@ -79,24 +79,34 @@ class SyncRecord:
         self.path = path
         self.hashes: dict[ObjectKey, str] = dict(hashes or {})
         self.dirty = False
+        # Why the file could not be read, when there may be one (see load).
+        self.unreadable: str | None = None
 
     @classmethod
     def load(cls, root: Path, target_name: str) -> SyncRecord:
-        path = root / SYNC_DIR / f"{_safe(target_name)}.json"
-        hashes: dict[ObjectKey, str] = {}
-        if path.is_file():
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                raw = {}
-            if not isinstance(raw, dict):
-                raw = {}
-            fmt = raw.get("format") if isinstance(raw.get("format"), int) else 1
-            for rel, value in (raw.get("objects") or {}).items():
-                key = _key_from_record(rel, fmt)
-                if key is not None and isinstance(value, str):
-                    hashes[key] = value
-        return cls(path, hashes)
+        """The target's record; empty when there is none. One this user may not read
+        (`.sqlsc` or the file belongs to someone else) is no record either, with the
+        reason in `unreadable`. It starts dirty, so a command that writes always tries
+        to save it, and stops there when it cannot; try_save leaves the file alone."""
+        record = cls(root / SYNC_DIR / f"{_safe(target_name)}.json")
+        try:
+            # No is_file() first: it raises when `.sqlsc` cannot be entered.
+            raw = json.loads(record.path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, NotADirectoryError):
+            return record
+        except OSError as exc:
+            record.unreadable, record.dirty = _reason(exc), True
+            return record
+        except ValueError:
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        fmt = raw.get("format") if isinstance(raw.get("format"), int) else 1
+        for rel, value in (raw.get("objects") or {}).items():
+            key = _key_from_record(rel, fmt)
+            if key is not None and isinstance(value, str):
+                record.hashes[key] = value
+        return record
 
     def save(self) -> None:
         if self.path is None or not self.dirty:
@@ -117,11 +127,15 @@ class SyncRecord:
         record is optional, so a folder that cannot be written (a read-only checkout,
         `.sqlsc` owned by someone else or a file) is not a reason to fail the command
         (#116). Returns why the record could not be saved, or None. The record stays
-        in memory and dirty, and the file on disk keeps its previous bytes."""
+        in memory and dirty, and the file on disk keeps its previous bytes. A record
+        that could not be read is not replaced: what it holds is unknown here, and
+        the warning about reading it has said so."""
+        if self.unreadable:
+            return None
         try:
             self.save()
         except OSError as exc:
-            return exc.strerror or str(exc) or type(exc).__name__
+            return _reason(exc)
         return None
 
     @property
@@ -168,6 +182,10 @@ class SyncRecord:
         if db_same and not file_same:
             return REPO
         return BOTH
+
+
+def _reason(exc: OSError) -> str:
+    return exc.strerror or str(exc) or type(exc).__name__
 
 
 def _safe(name: str) -> str:

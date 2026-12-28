@@ -2,8 +2,8 @@
 
 The sync record is optional (its own note says "Safe to delete"), so a read-only
 checkout must still answer: exit as usual, valid JSON, and one warning that says
-the record was not saved. Commands that write the repo keep failing before they
-change anything.
+the record was not saved. Commands that write the repo keep failing when there is a
+record to save that cannot be.
 """
 
 from __future__ import annotations
@@ -13,11 +13,12 @@ import shutil
 
 import pytest
 
+from coop_sqlsc import catalog
 from coop_sqlsc import sync as sync_mod
 from coop_sqlsc.objects import ObjectKey
 from coop_sqlsc.sync import SyncRecord
 
-from .test_unread_objects import repo, run  # noqa: F401  (the faked database and git repo fixture)
+from .test_unread_objects import VIEW_ROW, repo, run, view_file  # noqa: F401  (repo: faked database and git repo)
 
 WARNING = "Could not save .sqlsc/sync/dev.json"
 
@@ -67,9 +68,21 @@ def test_a_read_only_command_answers_with_a_warning(repo, monkeypatch, how, comm
 def test_commit_still_stops_before_it_changes_anything(repo):  # noqa: F811
     _sqlsc_is_a_file(repo)
     head = repo.git("rev-parse", "HEAD")
+    # Something to commit: without it HEAD stays where it is whether commit stops or not.
+    before = view_file(repo).read_text(encoding="utf-8")
+    changed = (2, "CREATE VIEW dbo.vT AS SELECT Id, 1 AS One FROM dbo.T", True, True)
+    modules = [changed if row == VIEW_ROW else row for row in repo.rows[catalog.MODULES_SQL]]
+    repo.rows = {**repo.rows, catalog.MODULES_SQL: modules}
     result = run(repo, "--json", "commit", "-m", "Read-only")
     assert result.exit_code != 0
+    assert isinstance(result.exception, OSError)
     assert repo.git("rev-parse", "HEAD") == head
+    assert view_file(repo).read_text(encoding="utf-8") == before
+    # The record can be saved again: the same commit now goes through.
+    (repo / ".sqlsc").unlink()
+    assert run(repo, "--json", "commit", "-m", "Writable").exit_code == 0
+    assert repo.git("rev-parse", "HEAD") != head
+    assert view_file(repo).read_text(encoding="utf-8") != before
 
 
 def test_try_save_keeps_the_record_dirty_in_memory(tmp_path):
@@ -81,3 +94,13 @@ def test_try_save_keeps_the_record_dirty_in_memory(tmp_path):
     assert record.dirty and key in record
     with pytest.raises(OSError):
         record.save()
+
+
+@pytest.mark.parametrize("command", [("status",), ("diff",), ("script", "--dry-run"), ("get-latest", "--dry-run")])
+def test_a_read_only_command_tries_to_save_the_record_once(repo, monkeypatch, command):  # noqa: F811
+    _sqlsc_is_a_file(repo)
+    tried = []
+    save = SyncRecord.save
+    monkeypatch.setattr(SyncRecord, "save", lambda self: (tried.append(self.dirty), save(self))[1])
+    assert run(repo, "--json", *command).exit_code == 0
+    assert tried == [True]
