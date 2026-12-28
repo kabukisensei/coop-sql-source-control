@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Newtonsoft.Json.Linq;
@@ -24,6 +25,14 @@ namespace CoopSqlSourceControl.Core
             var changes = ChangeInfo.ListFrom(status);
             var pending = MigrationInfo.PendingFrom(status);
             var warnings = (status?["warnings"] as JArray)?.Select(w => w.ToString()).ToList() ?? new List<string>();
+            // checkouts.message already gives the same reason. When there is a banner,
+            // drop the legacy warning to avoid showing it twice.
+            if (warnings.Count > 0 && CheckoutsBanner.For(Checkouts(status)) != null)
+            {
+                warnings.RemoveAll(w => w.StartsWith("Checkouts could not be read:", StringComparison.Ordinal)
+                    || w.StartsWith("Checkouts could not be read from '", StringComparison.Ordinal));
+            }
+
             string text;
             if (IsComplete(status))
             {
@@ -55,6 +64,15 @@ namespace CoopSqlSourceControl.Core
             }
 
             return text;
+        }
+
+        /// <summary>
+        /// Whether the checkouts could be read, from the answer's `checkouts` object; null
+        /// when an older sqlsc did not send one (then nothing is shown about them).
+        /// </summary>
+        public static CheckoutsInfo Checkouts(JObject status)
+        {
+            return CheckoutsInfo.From(status);
         }
 
         /// <summary>False only when sqlsc says the comparison left something out.</summary>

@@ -22,6 +22,21 @@ namespace CoopSqlSourceControl.Core
             return Run(token, "targets");
         }
 
+        public Task<CliResult> LocalTargetsAsync(CancellationToken token)
+        {
+            return Run(token, "targets", "--local");
+        }
+
+        public Task<CliResult> TargetsAddAsync(TargetPlan plan, string revision, CancellationToken token)
+        {
+            return Run(token, plan.AddArguments(revision));
+        }
+
+        public Task<CliResult> LocksSetTargetAsync(string name, string revision, CancellationToken token)
+        {
+            return Run(token, TargetPlan.LocksArguments(name, revision));
+        }
+
         public Task<CliResult> StatusAsync(string target, CancellationToken token)
         {
             return Run(token, "status", "--target", target);
@@ -87,6 +102,22 @@ namespace CoopSqlSourceControl.Core
             }
 
             return Run(token, args.Concat(objects));
+        }
+
+        /// <summary>
+        /// Signs in to Azure for a target (`sqlsc sign-in`): sqlsc runs `az login`, then checks
+        /// that a token can really be acquired. Only run because the user asked for it: it opens
+        /// a sign-in prompt. The token stays inside sqlsc; the answer never holds it.
+        /// </summary>
+        public Task<CliResult> SignInAsync(string target, CancellationToken token)
+        {
+            return Run(token, SignInCommand(target));
+        }
+
+        /// <summary>The command SignInAsync runs, after the `--json --config PATH` every run starts with.</summary>
+        public static IList<string> SignInCommand(string target)
+        {
+            return new List<string> { "sign-in", "--target", target, "--json" };
         }
 
         private static IEnumerable<string> Push(bool push)

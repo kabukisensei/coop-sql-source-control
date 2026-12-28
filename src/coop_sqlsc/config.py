@@ -2,7 +2,8 @@
 
 A repo linked to a database has an `sqlsc.yml` at its root:
 
-    folder: database      # object scripts live here, relative to this file
+    folder: Shop          # object scripts live here, relative to this file; `sqlsc init`
+                          # names it after the database, and left out it is `database`
     layout: type          # optional: `type` (Tables/dbo.Customer.sql, the default) or
                           # `schema` (dbo/Tables/Customer.sql, what SSMS and SqlPackage
                           # write); left out, the files in the folder decide
@@ -12,9 +13,9 @@ A repo linked to a database has an `sqlsc.yml` at its root:
         kind: sql_server
         server: localhost,1433
         database: Shop
-        auth: sql
-        user: sa
-        password_env: SQLSC_PASSWORD
+        auth: sql         # sql | windows | entra | entra-interactive; entra (the Azure CLI's
+        user: sa          # sign-in) is the default for every kind but sql_server; for
+        password_env: SQLSC_PASSWORD   # entra-interactive `user:` is an optional sign-in hint
     locks:                # optional: where checkouts are recorded
       target: shared      # default: the target being worked on
       repo: sales-db      # default: the git origin URL
@@ -184,7 +185,10 @@ class Config:
         names += [n for n in self.coop_targets if n not in self.targets]
         return names
 
-    def target(self, name: str | None = None) -> Target:
+    def target(self, name: str | None = None, *, lookup: bool = True) -> Target:
+        """The named target (or the default one). `lookup=False` is for `sqlsc sign-in`, which
+        must work while the sign-in is broken: a Fabric entry with no `server` is then not
+        looked up through the Fabric API (that needs a token) and gets a placeholder host."""
         chosen = name or self.default_target
         if not chosen:
             raise ConfigError(f"No target named. Pass --target, or set `target:` in {self.path.name}.")
@@ -196,7 +200,10 @@ class Config:
         merged = {**base, **own}
         if base and self.coop_tenant_id and not _text(merged.get("tenant_id")):
             merged["tenant_id"] = self.coop_tenant_id
-        _fill_fabric_server(chosen, merged)
+        if lookup:
+            _fill_fabric_server(chosen, merged)
+        elif _awaits_fabric_lookup(merged):
+            merged["server"] = SERVER_NOT_LOOKED_UP
         source = (
             CONFIG_NAME
             if own and not base
@@ -248,6 +255,19 @@ def build_target(name: str, raw: dict[str, Any], *, source: str = CONFIG_NAME) -
     )
 
 
+SERVER_NOT_LOOKED_UP = "(not looked up)"
+
+
+def _awaits_fabric_lookup(raw: dict[str, Any]) -> bool:
+    """True for an entry _fill_fabric_server would ask the Fabric API about."""
+    server = _text(raw.get("server"))
+    return (
+        _text(raw.get("kind")) in ("fabric_warehouse", "fabric_lakehouse", "fabric_sql_database")
+        and (not server or server.upper().startswith("TODO"))
+        and bool(_text(raw.get("workspace_id")) and _text(raw.get("item_id")))
+    )
+
+
 def _fill_fabric_server(name: str, raw: dict[str, Any]) -> None:
     """A Fabric Warehouse, Lakehouse or SQL database entry with workspace_id and item_id but
     no server (how coop's contract names them) gets its SQL host from the Fabric API. A SQL
@@ -274,6 +294,57 @@ def _fill_fabric_server(name: str, raw: dict[str, Any]) -> None:
         ) from exc
 
 
+OLD_FOLDER = "database"  # what a sqlsc.yml with no `folder:` means, and what init used to name every repo
+FOLDER_NAME_LIMIT = 64
+_FOLDER_FORBIDDEN = frozenset('<>:"/\\|?*')  # what Windows does not allow in a name
+_DEVICE_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL", *(f"COM{n}" for n in range(10)), *(f"LPT{n}" for n in range(10))]
+)
+
+
+def folder_name_for(database: str) -> str:
+    """The scripts folder `sqlsc init` gives a new repo: the database's name, as far as it
+    can be a folder name on every platform. Characters Windows forbids and control
+    characters are dropped, as are dots, spaces and dashes at the start (a hidden folder,
+    or a name git would read as an option) and dots and spaces at the end (Windows drops
+    them itself); it is cut to FOLDER_NAME_LIMIT characters. A name with nothing usable
+    left, or one of Windows's device names (CON, NUL, COM1, ...), gives `database`."""
+    kept = "".join(ch for ch in database if ch not in _FOLDER_FORBIDDEN and ch.isprintable())
+    kept = kept.lstrip(". -")[:FOLDER_NAME_LIMIT].rstrip(". ")
+    if not kept or kept.split(".")[0].strip().upper() in _DEVICE_NAMES:
+        return OLD_FOLDER
+    return kept
+
+
+def folder_for_init(path: Path, target: str, entry: dict[str, Any] | None, has_scripts: Any) -> str:
+    """The scripts folder for the repo `init` is linking at `path` (its sqlsc.yml) when no
+    --folder was given. A repo that already has its scripts keeps where they are: the
+    folder an sqlsc.yml being replaced names, or `database`, when `has_scripts(folder)`.
+    Only a new repo is named after the target's database (see folder_name_for), which is
+    `entry`'s, or coop's contract entry for `target` when init borrows its targets."""
+    root = path.parent
+    current = ""
+    if path.is_file():
+        try:
+            current = _text(_read_yaml(path).get("folder")) or OLD_FOLDER
+        except (ConfigError, OSError, UnicodeDecodeError):
+            current = ""
+    for existing in dict.fromkeys(filter(None, [current, OLD_FOLDER])):
+        if has_scripts(root / existing):
+            return existing
+    database = _text((entry or {}).get("database"))
+    coop = None if entry else find_coop_contract(root)
+    if coop is not None:
+        try:
+            borrowed = _mapping(_read_yaml(coop).get("sql_targets"), "sql_targets").get(target)
+        except (ConfigError, OSError, UnicodeDecodeError):
+            borrowed = None
+        database = _text(borrowed.get("database")) if isinstance(borrowed, dict) else ""
+    if database.upper().startswith("TODO"):
+        database = ""
+    return folder_name_for(database)
+
+
 def find_config(start: Path | None = None) -> Path | None:
     here = (start or Path.cwd()).resolve()
     for folder in (here, *here.parents):
@@ -291,13 +362,13 @@ def find_coop_contract(start: Path) -> Path | None:
     return None
 
 
-def load(start: Path | None = None, *, config_path: Path | None = None) -> Config:
+def load(start: Path | None = None, *, config_path: Path | None = None, config_text: str | None = None) -> Config:
     if config_path is not None and not config_path.is_file():
         raise ConfigError(f"{config_path} does not exist. Run `sqlsc init` to create it.")
     path = config_path or find_config(start)
     if path is None:
         raise ConfigError(f"No {CONFIG_NAME} found here or in any parent folder. Run `sqlsc init` in the repo first.")
-    raw = _read_yaml(path)
+    raw = _read_yaml(path, config_text)
     config = Config(
         path=path,
         folder=_text(raw.get("folder")) or "database",
@@ -334,23 +405,33 @@ def write_new(
     target_entry: dict[str, Any] | None,
     filters: dict[str, list[str]] | None = None,
     layout: str = "",
+    locks_target: str = "",
+    locks_entry: dict[str, Any] | None = None,
 ) -> None:
+    """Writes a new sqlsc.yml. `locks_target` and `locks_entry` add a second target, the
+    shared checkout database, and the `locks: target:` that names it; the working target
+    (`target`) is written exactly as without them."""
     lines = [
         "# coop-sql-source-control: links this repo to a database.",
-        f"folder: {folder}",
+        f"folder: {_yaml_text(folder)}",
     ]
     if layout:
         lines.append(f"layout: {layout}")
     lines.append(f"target: {target}")
     for key, names in (filters or {}).items():
         lines.append(f"{key}: {_yaml_scalar(list(names))}")
-    if target_entry:
+    entries = {name: entry for name, entry in ((target, target_entry), (locks_target, locks_entry)) if entry}
+    if entries:
         lines.append("targets:")
-        lines.append(f"  {target}:")
-        for key, value in target_entry.items():
+    for name, entry in entries.items():
+        lines.append(f"  {name}:")
+        for key, value in entry.items():
             if value in (None, ""):
                 continue
             lines.append(f"    {key}: {_yaml_scalar(value)}")
+    if locks_target and locks_entry:
+        lines.append("locks:")
+        lines.append(f"  target: {locks_target}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -364,9 +445,9 @@ def password_for(target: Target) -> str:
     return value
 
 
-def _read_yaml(path: Path) -> dict[str, Any]:
+def _read_yaml(path: Path, text: str | None = None) -> dict[str, Any]:
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig") if text is None else text) or {}
     except yaml.YAMLError as exc:
         raise ConfigError(f"{path} is not valid YAML: {exc}") from exc
     if not isinstance(data, dict):
@@ -394,6 +475,13 @@ def _schema_list(value: Any, what: str) -> frozenset[str]:
 
 def _text(value: Any) -> str:
     return str(value).strip() if value is not None else ""
+
+
+def _yaml_text(value: str) -> str:
+    """A string as one YAML scalar on one line: plain when it reads back as itself
+    (`database`, `Sales DB`), quoted when it would not (`true`, `2024`, `a #b`)."""
+    dumped = yaml.safe_dump(value, default_flow_style=True, width=1_000_000, allow_unicode=True)
+    return dumped.strip().removesuffix("...").strip()
 
 
 def _yaml_scalar(value: Any) -> str:

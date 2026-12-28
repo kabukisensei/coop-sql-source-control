@@ -29,6 +29,7 @@ from .cli import (
     console,
     emit,
     fail,
+    fail_connect,
     main,
     run_update,
 )
@@ -68,7 +69,7 @@ def data_add(opts: Opts, tables: tuple[str, ...], target_name: str | None) -> No
     try:
         conn = open_connection(target)
     except (ConfigError, ConnectError) as exc:
-        fail(opts, "connect", str(exc))
+        fail_connect(opts, exc)
         raise
     try:
         for name in tables:
@@ -117,7 +118,7 @@ def dependencies(opts: Opts, target_name: str | None) -> None:
     try:
         conn = open_connection(target)
     except (ConfigError, ConnectError) as exc:
-        fail(opts, "connect", str(exc))
+        fail_connect(opts, exc)
         raise
     try:
         found = _dependencies(conn, target)
@@ -386,7 +387,7 @@ def history(opts: Opts, target_name: str | None, limit: int) -> None:
     try:
         conn = open_connection(target)
     except (ConfigError, ConnectError) as exc:
-        fail(opts, "connect", str(exc))
+        fail_connect(opts, exc)
         raise
     try:
         cur = conn.cursor()

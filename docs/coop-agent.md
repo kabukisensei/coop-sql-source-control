@@ -9,6 +9,34 @@ coop-agent calls standalone tools by shelling out and reading JSON, the way its
   Success is `{"ok": true, "command": …}`; a problem the user must fix is
   `{"ok": false, "error": {"kind": "config" | "connect" | "read" | "locks" | …, "message": …}}`
   with exit code 2. The message is written for a person and says what to do.
+- A database that cannot be opened says why in `error.kind`, so the agent never has
+  to read the message to decide what to do:
+
+  | `kind` | Meaning | What to do |
+  | --- | --- | --- |
+  | `sign_in_required` | Azure wants a fresh interactive sign-in (an expired or revoked sign-in, MFA, no login at all) | Ask the user to sign in, then run the command again |
+  | `azure_cli_unavailable` | The Azure CLI, which holds the sign-in, is not installed | Ask the user to install it; signing in cannot work without it |
+  | `database_access_denied` | The sign-in worked, but the account cannot open the database | Ask for access; do not sign in again |
+  | `connect` | Anything else: the server is unreachable, a firewall, a wrong password, a sign-in a policy blocks | Show the message |
+
+  The error also has `target` (the target's name), `code` when Azure named an Entra
+  error (`"AADSTS70043"`), and `"action": "sign_in"` when signing in fixes it:
+  `{"ok": false, "error": {"kind": "sign_in_required", "message": …, "code": "AADSTS70043", "target": "dev", "action": "sign_in"}}`.
+  A field that is not known is left out. A sign-in that a Conditional Access policy
+  blocks outright (a device that is not compliant, for example) stays `connect` and
+  keeps its `code`, because signing in again does not help.
+- `sqlsc sign-in --target NAME --json` is the one command that opens a prompt (the
+  Azure sign-in, in a browser or the Windows account picker), so the agent runs it
+  only when the user asks to sign in, never on its own and never in CI. It answers
+  `{"ok": true, "target": …, "tenant_id": … or null, "verified": true, "expires_on": "2026-12-15T18:00:00Z"}`
+  only after a token for Azure SQL was really acquired; the token itself is never in
+  any output. Its failures are `sign_in_required` (the sign-in did not produce a
+  token), `sign_in_cancelled` (the prompt was closed or interrupted, or
+  `"code": "timeout"` after `--timeout` seconds, default 300),
+  `azure_cli_unavailable` and `config` (the target does not sign in to Azure). It
+  opens no database, writes no file and never signs anyone out. After it succeeds,
+  re-running a read such as `status` is safe; a command that writes (`commit`,
+  `get-latest`, `deploy`, `checkin`) is run again only when the user asks for it.
 - `status` says whether its comparison was complete: `completeness.complete`, with
   typed `completeness.reasons` when it was not (see below). An empty `changes` list
   alone does not mean the repo matches the database.
@@ -24,6 +52,15 @@ coop-agent calls standalone tools by shelling out and reading JSON, the way its
   protected target (prod); `deploy` changes one only with `--confirm <target>`,
   which the agent passes only after the user approves that release. `--dry-run`
   and `--output` on either show the script without running it.
+- `script` with no objects named leaves a file when the sync record shows the
+  repo side changed since the last sync, as `commit` does, and lists it under
+  `held_back` with the reason. With no sync record yet (a fresh clone), it holds
+  every file that differs (`origin` `unknown`); an object the repo has no file for
+  is still written. `commit` does not hold those: with no sync record it still
+  writes the database's version of a file that differs, so look at `sqlsc status`
+  first on a fresh clone.
+  Scripting the object by name (or `--force`) writes the database's version; an
+  agent does that only after the user says the database's side wins.
 - `commit` also commits `sqlsc.yml`, `.gitattributes`, `.gitignore` and the
   scripts folder's `.editorconfig` while they are new or changed (listed as
   `setup_files`), so the first baseline commit links
@@ -53,6 +90,9 @@ coop-agent calls standalone tools by shelling out and reading JSON, the way its
   same trailer on its own.
 - `checkout`, `checkin`, `unlock` and `guard` write only to the `sqlsc` schema
   (the lock table and the guard trigger); `checkin` also makes a git commit.
+  The guard stops a second login's `ALTER`, `DROP`, index change or `sp_rename`
+  on a checked-out object; for `sp_rename` that covers tables, views, procedures,
+  functions, columns, indexes and statistics, and does not cover table constraints.
   A checkout that clashes returns `"ok": false` with the owner in `conflicts`
   and exit code 1.
 
@@ -97,6 +137,7 @@ $ coop-sqlsc --json status --target dev
   "user": "ada@example.com",
   "changes": [{"action": "new", "origin": "database", "type": "view", "schema": "dbo", "name": "vSales", "object": "[dbo].[vSales]", "path": "Views/dbo.vSales.sql", "locked_by": null, "mine": false}],
   "locks": [],
+  "checkouts": {"state": "ok", "lock_target": "dev", "message": null},
   "warnings": []
 }
 ```
@@ -127,6 +168,15 @@ still lists it under `git.unmerged`; for a migration script `type` is `migration
 that were found. A plain `status` exits 0 either way; `status --exit-code` exits
 3 when the comparison was incomplete, with or without changes, and 1 when it was
 complete and anything differs.
+
+`checkouts` says whether the checkouts could be read: `state` is `ok`,
+`not_configured` (the target cannot hold the checkout table and `locks: target:`
+names nothing usable), `unreachable`, `access_denied` or `sign_in_required`,
+with the `lock_target` they are read from, a `message` when they could not be,
+and the Entra error `code` when there is one. Read it rather than the warnings.
+When it is not `ok`, `commit` will stop with a `locks` error: say why, and do
+not answer it with `--force` unless the person asks for that (see *A shared
+checkout database* in the README).
 
 `user` is who sqlsc ran as (git `user.email`, or `--as`); `locked_by` names
 who has an object checked out and `mine` is true when that is this user, so

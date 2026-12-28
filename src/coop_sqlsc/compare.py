@@ -68,6 +68,12 @@ class Change:
             # diff both in one shape, so the diff shows the change, not the layout.
             if is_sqlsc_shape(before_text) != is_sqlsc_shape(after_text):
                 before_text, after_text = sqlsc_shape(before_text), sqlsc_shape(after_text)
+        elif self.key.type == "data" and before_text and after_text:
+            # The comparison reads N'x' as 'x' and NCHAR(n) as CHAR(n) (_drop_n_prefix), so
+            # a v1.0.21 file's unchanged rows would show as hunks next to a real edit.
+            # For display only, a file row the comparison counts as unchanged shows as
+            # the database writes it (#111).
+            before_text = _same_rows_as(before_text, after_text)
         before = before_text.splitlines(keepends=True)
         after = after_text.splitlines(keepends=True)
         return "".join(
@@ -202,15 +208,45 @@ def _comparable_data(text: str) -> str:
     file with rows out of key order, or N'…' for a varchar column, inserts the same rows as
     the scripted one, so it must not show as changed forever after it is applied."""
     lines = text.split("\n")
+    span = _values_rows(lines)
+    if span is None:
+        return text
+    start, end = span
+    rows = sorted(_drop_n_prefix(line.strip().lstrip(",").strip()) for line in lines[start:end])
+    return "\n".join(lines[:start] + rows + lines[end:])
+
+
+def _values_rows(lines: list[str]) -> tuple[int, int] | None:
+    """Where the VALUES rows of a static data script start and end, or None."""
     try:
         start = lines.index("        VALUES") + 1
     except ValueError:
-        return text
+        return None
     end = start
     while end < len(lines) and not lines[end].startswith("    ) AS v ("):
         end += 1
-    rows = sorted(_drop_n_prefix(line.strip().lstrip(",").strip()) for line in lines[start:end])
-    return "\n".join(lines[:start] + rows + lines[end:])
+    return start, end
+
+
+def _same_rows_as(file_text: str, db_text: str) -> str:
+    """`file_text` with each VALUES row that compares equal to a database row (the
+    comparison's own row test, _drop_n_prefix) written as the database writes it,
+    keeping the file line's indent and leading comma. Other lines stay as they are."""
+    file_lines, db_lines = file_text.split("\n"), same_line_endings(db_text).split("\n")
+    file_span, db_span = _values_rows(file_lines), _values_rows(db_lines)
+    if file_span is None or db_span is None:
+        return file_text
+    db_rows: dict[str, str] = {}
+    for line in db_lines[db_span[0] : db_span[1]]:
+        row = line.strip().lstrip(",").strip()
+        db_rows.setdefault(_drop_n_prefix(row), row)
+    for i in range(*file_span):
+        line = file_lines[i]
+        row = line.strip().lstrip(",").strip()
+        written = db_rows.get(_drop_n_prefix(row))
+        if row and written is not None and written != row and line.endswith(row):
+            file_lines[i] = line[: len(line) - len(row)] + written
+    return "\n".join(file_lines)
 
 
 _CONTROL_CHAR = re.compile(r"CHAR\((\d+)\)")
