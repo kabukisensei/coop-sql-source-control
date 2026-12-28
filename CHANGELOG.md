@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `sqlsc.ObjectLock` stores `SchemaName`, `ObjectName` and `LockedBy` as `nvarchar`
-  (128, 128 and 256), and the edit guard's `@owner` variable is `nvarchar` too.
+- On SQL Server, Azure SQL and a Fabric SQL database, `sqlsc.ObjectLock` stores
+  `SchemaName`, `ObjectName` and `LockedBy` as `nvarchar` (128, 128 and 256), and
+  the edit guard's `@owner` variable is `nvarchar` too.
   Those columns used to be `varchar`, which follows the database collation's code
   page, so under a Latin1 collation a name such as `dbo.売上` was stored as
   `dbo.??`: the lock could not be released, the edit guard compared the real name
@@ -29,4 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `--json`) and lock commands keep working as they do today. The warning
   is repeated on the next `ensure()` until a login that can `ALTER` the table
   runs it. If the columns convert but the login cannot change the guard
-  trigger, the trigger is left unchanged and a separate warning says so.
+  trigger, or cannot see whether there is one, the trigger is left unchanged and
+  a separate warning says so.
+- A lock table in a Fabric Warehouse keeps its `varchar` columns and is not
+  converted: a Warehouse has no `nvarchar` columns, and its `varchar` is UTF-8.

@@ -10,16 +10,19 @@ Rows are scoped by repo, so one lock database can serve many repos. A lock
 records who holds it (their git e-mail, or `--as`) and the database login
 that took it, which the optional edit guard compares against.
 
-SchemaName, ObjectName and LockedBy are nvarchar. A varchar column is stored
-in the database collation's code page, so under a Latin1 collation a name such
-as 売上 is saved as ??, the lock cannot be released, and the edit guard never
-matches. The other columns stay varchar and datetime2, which every target
-accepts (nvarchar does too, including Fabric Warehouse).
+SchemaName, ObjectName and LockedBy are nvarchar on SQL Server, Azure SQL and a
+Fabric SQL database. A varchar column there is stored in the database collation's
+code page, so under a Latin1 collation a name such as 売上 is saved as ??, the
+lock cannot be released, and the edit guard never matches. A Fabric Warehouse has
+no nvarchar columns; its varchar is UTF-8, which has those characters. See
+name_column_type(). The other columns are varchar and datetime2, which every
+target accepts.
 
 ensure() creates a missing table with those types. When the table is already
-there it converts any of those columns that are still varchar, once, inside a
-transaction. A name already stored as ?? cannot be recovered. Without ALTER
-permission the table is left unchanged and a warning is recorded.
+there it converts any of those columns that should be nvarchar and are still
+varchar, once, inside a transaction. A name already stored as ?? cannot be
+recovered. Without ALTER permission the table is left unchanged and a warning is
+recorded.
 """
 
 from __future__ import annotations
@@ -56,27 +59,49 @@ NVARCHAR_PERMISSION_WARNING = (
     "stored as '?' and then cannot be released, and the edit guard will not match them. "
     "Ask someone with ALTER rights to run `sqlsc checkout` once. ASCII names still work."
 )
+# Also shown when this login cannot tell whether there is a trigger to update.
 TRIGGER_PERMISSION_WARNING = (
-    "Could not update the sqlsc_guard trigger to use nvarchar because permission was denied. "
-    "The trigger was left unchanged, so a non-ASCII name can fail to trip the edit guard "
-    "until someone allowed to create a database trigger runs `sqlsc guard install`."
+    "Could not read or update the sqlsc_guard trigger with this login's permissions. If the edit "
+    "guard is installed it may still use varchar, and then shows '?' for the non-ASCII characters in "
+    "the name of whoever holds a checkout. To update it, ask someone allowed to create a database "
+    "trigger to run `sqlsc guard install`."
 )
 
+
+def name_column_type(*, transactional: bool) -> str:
+    """The type of the lock table's name columns, and of the edit guard's @owner variable.
+
+    The one place that decides it. `transactional` is what a LockStore is told about its
+    target: true for TRANSACTIONAL_KINDS (SQL Server, Azure SQL, Fabric SQL database),
+    false for a Fabric Warehouse, the only other kind that can hold the table. A Warehouse
+    refuses nvarchar columns; its collations are UTF-8, so varchar has every character
+    (there the length counts bytes, not characters).
+    """
+    return "nvarchar" if transactional else "varchar"
+
+
 CREATE_SCHEMA = "IF SCHEMA_ID(N'sqlsc') IS NULL EXEC (N'CREATE SCHEMA sqlsc')"
-CREATE_TABLE = """
+
+
+def create_table_sql(*, transactional: bool) -> str:
+    name_type = name_column_type(transactional=transactional)
+    return f"""
 IF OBJECT_ID(N'sqlsc.ObjectLock') IS NULL
 CREATE TABLE sqlsc.ObjectLock
 (
       Repo varchar(400) NOT NULL
      ,ObjectType varchar(20) NOT NULL
-     ,SchemaName nvarchar(128) NOT NULL
-     ,ObjectName nvarchar(128) NOT NULL
-     ,LockedBy nvarchar(256) NOT NULL
+     ,SchemaName {name_type}(128) NOT NULL
+     ,ObjectName {name_type}(128) NOT NULL
+     ,LockedBy {name_type}(256) NOT NULL
      ,LoginName varchar(256) NOT NULL
      ,LockedAt datetime2(0) NOT NULL
      ,Note varchar(400) NULL
 )
 """
+
+
+CREATE_TABLE = create_table_sql(transactional=True)
 TABLE_EXISTS = "SELECT CASE WHEN OBJECT_ID(N'sqlsc.ObjectLock') IS NULL THEN 0 ELSE 1 END"
 LIST = (
     "SELECT Repo, ObjectType, SchemaName, ObjectName, LockedBy, LoginName, LockedAt, Note "
@@ -137,24 +162,27 @@ class LockStore:
     def ensure(self) -> bool:
         """Creates the schema and table when missing. Returns True when it created them.
 
-        An existing table is upgraded in place: SchemaName, ObjectName and LockedBy
+        A Fabric Warehouse table is right as it was created, and is left alone.
+        Elsewhere an existing table is upgraded in place: SchemaName, ObjectName and LockedBy
         that are still varchar become nvarchar of the same length and nullability,
         inside one transaction, and the edit guard is rewritten when its @owner
         variable is still varchar. A second call does nothing. Characters already
         stored as '?' are not recoverable. Without ALTER permission the table is
-        left as it is and `warnings` says so.
+        left as it is and `warnings` says so, as it does when the guard could not be
+        read or rewritten.
         """
         if not self.exists():
             self._create()
             return True
-        self._migrate_name_columns()
+        if name_column_type(transactional=self.transactional) == "nvarchar":
+            self._migrate_name_columns()
         return False
 
     def _create(self) -> None:
         cur = self.conn.cursor()
         try:
             cur.execute(CREATE_SCHEMA)
-            cur.execute(CREATE_TABLE)
+            cur.execute(create_table_sql(transactional=self.transactional))
         except Exception as exc:  # pyodbc.Error
             raise LockError(
                 f"Could not create the lock table sqlsc.ObjectLock: {exc}. Ask someone with CREATE TABLE "
@@ -163,14 +191,12 @@ class LockStore:
 
     def _migrate_name_columns(self) -> None:
         try:
-            statements = self._name_migration_statements()
+            statements, guard = self._name_migration_statements()
         except Exception as exc:  # pyodbc.Error, or LockError for an index we cannot rebuild
             if is_permission_error(exc):
                 self.warnings.append(NVARCHAR_PERMISSION_WARNING)
                 return
             raise
-        if not statements:
-            return
         trigger = [statement for statement in statements if _is_trigger_batch(statement)]
         table = [statement for statement in statements if statement not in trigger]
         # The table change is one transaction. A permission failure rolls it back and
@@ -183,6 +209,10 @@ class LockStore:
                     self.warnings.append(NVARCHAR_PERMISSION_WARNING)
                     return
                 raise
+        # A guard this login cannot see looks like no guard. Only the run that converts the
+        # columns can leave an old one behind, so later runs do not repeat a guess.
+        if guard.unreadable and (table or guard.installed):
+            self.warnings.append(TRIGGER_PERMISSION_WARNING)
         for statement in trigger:
             try:
                 self.conn.cursor().execute(statement)
@@ -192,7 +222,7 @@ class LockStore:
                     return
                 raise
 
-    def _name_migration_statements(self) -> tuple[str, ...]:
+    def _name_migration_statements(self) -> tuple[tuple[str, ...], GuardTrigger]:
         cur = self.conn.cursor()
         columns = [column_from_catalog(*row) for row in cur.execute(LOCK_COLUMNS_SQL).fetchall()]
         indexes = indexes_from_catalog(cur.execute(LOCK_INDEXES_SQL).fetchall())
@@ -201,30 +231,24 @@ class LockStore:
         foreign_keys = foreign_keys_from_catalog(cur.execute(LOCK_FOREIGN_KEYS_SQL).fetchall())
         foreign_keys += inbound_foreign_keys_from_catalog(cur.execute(LOCK_INBOUND_FOREIGN_KEYS_SQL).fetchall())
         statistics = statistics_from_catalog(cur.execute(LOCK_STATISTICS_SQL).fetchall())
-        trigger = cur.execute(LOCK_TRIGGER_SQL).fetchone()
-        return migration_statements(
+        guard = GuardTrigger(*cur.execute(LOCK_TRIGGER_SQL).fetchone())
+        statements = migration_statements(
             columns,
             indexes=indexes,
             defaults=defaults,
             checks=checks,
             foreign_keys=foreign_keys,
             statistics=statistics,
-            trigger_definition=None if trigger is None else trigger[0],
+            trigger_definition=guard.definition,
         )
+        return statements, guard
 
     def _execute_table_migration(self, statements: Sequence[str]) -> None:
-        """Drops, alters and recreates in one transaction on targets that have them.
+        """Drops, alters and recreates in one transaction; a failure rolls it back.
 
-        A failure rolls that work back. Fabric Warehouse has no user transaction;
-        the statements run one by one there, the same way other writes to it do.
         The guard trigger is not included: CREATE TRIGGER has to be the first
         statement of its own batch, so the caller runs it after this commits.
         """
-        if not self.transactional:
-            cur = self.conn.cursor()
-            for statement in statements:
-                cur.execute(statement)
-            return
         self._begin()
         try:
             cur = self.conn.cursor()
@@ -342,7 +366,8 @@ class LockStore:
 # --- which database holds the locks, and what a name refers to -------------------------------
 
 # Kinds that run the lock table's read-and-insert in one locked transaction, and
-# that can carry the database-level edit guard trigger.
+# that can carry the database-level edit guard trigger. They also have nvarchar columns:
+# a new kind here, or a new kind that holds tables, needs a look at name_column_type().
 TRANSACTIONAL_KINDS = ("sql_server", "azure_sql", "fabric_sql_database")
 GUARD_KINDS = TRANSACTIONAL_KINDS
 
@@ -522,7 +547,7 @@ BEGIN
     DECLARE @name nvarchar(128) = CASE WHEN @type IN (N'INDEX', N'COLUMN', N'STATISTICS')
         THEN @event.value('(/EVENT_INSTANCE/TargetObjectName)[1]', N'nvarchar(128)')
         ELSE @event.value('(/EVENT_INSTANCE/ObjectName)[1]', N'nvarchar(128)') END;
-    DECLARE @owner nvarchar(256), @since datetime2(0);
+    DECLARE @owner {name_column_type(transactional=True)}(256), @since datetime2(0);
     SELECT TOP (1) @owner = LockedBy, @since = LockedAt
     FROM sqlsc.ObjectLock
     WHERE SchemaName = @schema AND ObjectName = @name AND LoginName <> ORIGINAL_LOGIN();
@@ -541,7 +566,7 @@ GUARD_DROP = f"DROP TRIGGER IF EXISTS {GUARD_NAME} ON DATABASE"
 
 _LOCK_TABLE = "[sqlsc].[ObjectLock]"
 _OWNER_VARCHAR = re.compile(r"@owner\s+varchar\b", re.IGNORECASE)
-_PERMISSION_NUMBERS = ("(229)", "(262)", "(300)")
+_PERMISSION_NUMBERS = ("(229)", "(262)", "(300)", "(1088)", "(2104)", "(3701)", "(4902)", "(15151)")
 
 LOCK_COLUMNS_SQL = """
 SELECT c.name, TYPE_NAME(c.user_type_id), c.max_length, c.is_nullable
@@ -604,12 +629,32 @@ JOIN sys.columns AS c ON c.object_id = sc.object_id AND c.column_id = sc.column_
 WHERE s.object_id = OBJECT_ID(N'sqlsc.ObjectLock') AND s.user_created = 1
 ORDER BY s.stats_id, sc.stats_column_id
 """
+# Always one row. sys.triggers leaves out a database trigger this login may not see, so the
+# last two columns tell "there is none" from "not shown": either right shows it.
 LOCK_TRIGGER_SQL = """
-SELECT m.definition
-FROM sys.triggers AS t
-JOIN sys.sql_modules AS m ON m.object_id = t.object_id
-WHERE t.parent_class = 0 AND t.name = N'sqlsc_guard'
+SELECT (SELECT m.definition
+        FROM sys.triggers AS t
+        JOIN sys.sql_modules AS m ON m.object_id = t.object_id
+        WHERE t.parent_class = 0 AND t.name = N'sqlsc_guard'),
+       (SELECT COUNT(*) FROM sys.triggers AS t WHERE t.parent_class = 0 AND t.name = N'sqlsc_guard'),
+       HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'VIEW DEFINITION'),
+       HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'ALTER ANY DATABASE DDL TRIGGER')
 """
+
+
+@dataclass(frozen=True)
+class GuardTrigger:
+    """The LOCK_TRIGGER_SQL row: the installed guard as far as this login can see it."""
+
+    definition: str | None
+    installed: int
+    may_view_definition: int | None
+    may_alter_trigger: int | None
+
+    @property
+    def unreadable(self) -> bool:
+        """There is a guard without a readable definition, or there may be one we are not shown."""
+        return not self.definition and bool(self.installed or not (self.may_view_definition or self.may_alter_trigger))
 
 
 @dataclass(frozen=True)
@@ -691,7 +736,10 @@ def is_permission_error(exc: BaseException) -> bool:
     """True when SQL Server refused a statement for lack of rights.
 
     The text is the English message the CI image returns. The numbers are the
-    same in every language: 229 on an object, 262 and 300 in a database.
+    same in every language: 229 on an object, 262 and 300 in a database. DDL has
+    its own, most of them "does not exist or you do not have permission": 1088 and
+    4902 for ALTER TABLE, 3701 for DROP INDEX and DROP STATISTICS, 2104 and 15151
+    for CREATE OR ALTER TRIGGER.
     """
     text = str(exc)
     if "permission" in text.lower():
@@ -881,9 +929,15 @@ def migration_statements(
     outbound = [fk for fk in foreign_keys if not fk.inbound and _overlaps(names, fk.columns)]
     covering_checks = [check for check in checks if any(_mentions_column(check.definition, name) for name in names)]
     covering_defaults = [default for default in defaults if default.column in names]
-    covering_indexes = [index for index in indexes if _overlaps(names, index.column_names)]
+    covering_indexes = [
+        index
+        for index in indexes
+        if _overlaps(names, index.column_names) or _filters_on(names, index.filter_definition)
+    ]
     _reject_unsupported(covering_indexes)
-    covering_stats = [stat for stat in statistics if _overlaps(names, stat.columns)]
+    covering_stats = [
+        stat for stat in statistics if _overlaps(names, stat.columns) or _filters_on(names, stat.filter_definition)
+    ]
     drops = (
         [_drop_foreign_key(fk) for fk in inbound]
         + [_drop_foreign_key(fk) for fk in outbound]
@@ -915,7 +969,8 @@ def trigger_declares_varchar_owner(definition: str | None) -> bool:
     """True only when the installed guard still assigns the holder to a varchar variable.
 
     No trigger, or a definition we cannot read, is left alone: ensure() does not
-    install the guard, and a second run must not rewrite a trigger it cannot see.
+    install the guard, and must not rewrite a trigger it cannot see. It warns about
+    the unreadable one instead (GuardTrigger.unreadable).
     """
     return bool(definition and _OWNER_VARCHAR.search(definition))
 
@@ -929,6 +984,10 @@ def _varchar_name_columns(columns: Sequence[LockColumn]) -> tuple[LockColumn, ..
 
 def _overlaps(wanted: set[str], columns: Sequence[str]) -> bool:
     return any(column in wanted for column in columns)
+
+
+def _filters_on(wanted: set[str], predicate: str | None) -> bool:
+    return any(_mentions_column(predicate or "", name) for name in wanted)
 
 
 def _reject_unsupported(indexes: Sequence[IndexArtifact]) -> None:
@@ -972,7 +1031,8 @@ def _alter_column(column: LockColumn) -> str:
     else:
         size = str(_NAME_COLUMN_LENGTH[column.name])
     nullability = "NULL" if column.nullable else "NOT NULL"
-    return f"ALTER TABLE {_LOCK_TABLE} ALTER COLUMN {_ident(column.name)} nvarchar({size}) {nullability}"
+    name_type = name_column_type(transactional=True)
+    return f"ALTER TABLE {_LOCK_TABLE} ALTER COLUMN {_ident(column.name)} {name_type}({size}) {nullability}"
 
 
 def _drop_constraint(name: str) -> str:
@@ -1017,7 +1077,7 @@ def _recreate_indexes(indexes: Sequence[IndexArtifact]) -> list[str]:
         create = _create_key if index.kind in ("primary_key", "unique_constraint") else _create_index
         statements.append(create(index))
         if index.disabled:
-            statements.append(f"ALTER INDEX {_ident(index.index_name)} ON {_LOCK_TABLE} DISABLE")
+            statements.append(f"ALTER INDEX {_ident(index.name)} ON {_LOCK_TABLE} DISABLE")
     return statements
 
 

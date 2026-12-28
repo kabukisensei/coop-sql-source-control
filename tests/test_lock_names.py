@@ -218,7 +218,7 @@ def test_primary_key_defaults_checks_and_keys_come_back_in_order():
         "CREATE STATISTICS [STAT_Schema] ON [sqlsc].[ObjectLock] ([SchemaName]) WHERE ([SchemaName]<>'')",
         "ALTER TABLE [sqlsc].[ObjectLock] ADD CONSTRAINT [PK_ObjectLock] PRIMARY KEY CLUSTERED "
         "([Repo] ASC, [SchemaName] ASC)",
-        "ALTER INDEX [PK_ObjectLock_idx] ON [sqlsc].[ObjectLock] DISABLE",
+        "ALTER INDEX [PK_ObjectLock] ON [sqlsc].[ObjectLock] DISABLE",
         "ALTER TABLE [sqlsc].[ObjectLock] ADD CONSTRAINT [DF_Schema] DEFAULT ('dbo') FOR [SchemaName]",
         "ALTER TABLE [sqlsc].[ObjectLock] WITH CHECK ADD CONSTRAINT [CK_Schema] CHECK ([SchemaName]<>'')",
         "ALTER TABLE [sqlsc].[ObjectLock] WITH CHECK ADD CONSTRAINT [FK_Out] FOREIGN KEY ([SchemaName]) "

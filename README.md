@@ -505,6 +505,11 @@ need `locks: target:`. The `sqlsc` schema is never scripted or compared.
 
 ### Upgrading the lock table
 
+This section is about lock tables in SQL Server, Azure SQL and a Fabric SQL
+database. A Fabric Warehouse has no `nvarchar` columns: its `varchar` is UTF-8
+and stores such characters as they are, so a lock table there keeps `varchar`
+and is never converted.
+
 `SchemaName`, `ObjectName` and `LockedBy` are `nvarchar` (128, 128 and 256).
 They used to be `varchar`, which stores characters in the database collation's
 code page. Under a Latin1 collation a name such as `dbo.売上` was saved as
@@ -527,7 +532,9 @@ Without it the table is left as it is, sqlsc prints one warning (and, with
 keep working as they do today for names the old columns can store. The
 warning is printed again on the next `ensure()` until someone with `ALTER`
 rights runs it. If the columns do convert but this login cannot change the
-guard trigger, the trigger is left as it is and a separate warning says so.
+guard trigger, or cannot see whether there is one, the trigger is left as it is
+and a separate warning says so. An old trigger still stops the edit, but may show
+`?` in the name of whoever holds the checkout until `sqlsc guard install` is run.
 
 - `status` shows who has each changed object checked out.
 - `commit` leaves objects someone else has checked out for them to check in

@@ -1871,6 +1871,8 @@ def guard(opts: Opts, action: str, target_name: str | None) -> None:
                 cur.execute(locks.GUARD_SQL)
             except Exception as exc:  # pyodbc.Error
                 fail(opts, "permission", f"Could not create the guard trigger: {_first_error_line(exc)}")
+            # The trigger ensure() could not read or update has just been replaced.
+            warnings = [warning for warning in warnings if warning != locks.TRIGGER_PERMISSION_WARNING]
         elif action == "remove":
             cur.execute(locks.GUARD_DROP)
         installed = bool(cur.execute(locks.GUARD_EXISTS).fetchone()[0])
