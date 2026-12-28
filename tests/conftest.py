@@ -11,6 +11,15 @@ from coop_sqlsc.objects import batches
 SAMPLE = Path(__file__).parent / "sql" / "sample_db.sql"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_git_discovery(tmp_path_factory, monkeypatch):
+    """Keep an enclosing checkout out of Git's search, even when TMPDIR is in a repo.
+
+    Repositories and stray .git folders created under tmp_path remain visible.
+    """
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path_factory.getbasetemp().parent))
+
+
 def run_script(conn, text: str) -> None:
     cur = conn.cursor()
     for batch in batches(text):
@@ -82,3 +91,17 @@ def _default_layout():
 
     yield
     layout.use_layout(layout.TYPE_LAYOUT)
+
+
+@pytest.fixture(autouse=True)
+def _init_folder_of_older_tests(request, monkeypatch):
+    """`sqlsc init` names a new repo's scripts folder after its database. The tests written
+    before that run `init` with no --folder and then look in `database/`; for them init
+    still chooses `database`, exactly as if each had passed `--folder database`, so what
+    they check has not moved. A module that tests the naming itself sets
+    `INIT_NAMES_THE_FOLDER = True` and gets the real choice (see test_init_folder.py)."""
+    if getattr(request.module, "INIT_NAMES_THE_FOLDER", False):
+        return
+    from coop_sqlsc import config
+
+    monkeypatch.setattr(config, "folder_for_init", lambda *args, **kwargs: config.OLD_FOLDER)

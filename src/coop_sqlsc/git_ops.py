@@ -68,6 +68,36 @@ def repo_root(path: Path) -> Path:
         raise GitError(f"{path} is not inside a git repository. Run `git init` first.") from exc
 
 
+def init_repo(folder: Path) -> tuple[bool, Path]:
+    """Makes `folder` a git repository unless it is already inside one. Returns (True, folder)
+    when `git init` ran, (False, that repository's root) when there was nothing to do.
+
+    Only `git init` is ever run: no commit, no remote, no setting. A GitError whose cause is
+    a FileNotFoundError means git itself is missing.
+
+    git decides what "inside a repository" means: a stray empty `.git` folder higher up is
+    not one. But when git fails for another reason while a `.git` is there to see (an owner
+    it does not trust, a `.git` file that points nowhere), nothing is run: a second
+    repository inside the first would hide these files from it."""
+    try:
+        return False, Path(_git(folder, "rev-parse", "--show-toplevel"))
+    except GitError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            raise
+        here = folder.resolve()
+        holder = next((p for p in (here, *here.parents) if (p / ".git").exists()), None)
+        if holder is not None and _NO_REPO_FOUND not in str(exc):
+            raise GitError(f"git could not read the repository at {holder} ({exc})") from exc
+    _git(folder, "init")
+    return True, folder
+
+
+# How git says its search for a repository found none ("... (or any of the parent
+# directories): .git", "... (or any parent up to mount point /)"), as against a `.git`
+# it found and could not use ("not a git repository: <path>").
+_NO_REPO_FOUND = "not a git repository (or any"
+
+
 def commit_paths(root: Path, paths: list[Path], message: str, trailers: list[str] | None = None) -> str | None:
     """Stage and commit exactly these paths. Returns the new commit's short hash, or None if nothing changed.
 

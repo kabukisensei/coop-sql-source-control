@@ -30,5 +30,50 @@ namespace CoopSqlSourceControl.Core
 
             return string.IsNullOrEmpty(lastConfig) ? null : Path.GetDirectoryName(lastConfig);
         }
+
+        /// <summary>
+        /// Where the "Initialize SQL Source Control" dialog's folder browser starts: the open
+        /// solution's folder when there is one, else the folder above the repo opened last
+        /// (a new repo usually goes beside the others), else null (the dialog's own choice).
+        /// </summary>
+        public static string NewRepoStartFolder(string solutionFolder, string lastConfig)
+        {
+            if (!string.IsNullOrWhiteSpace(solutionFolder))
+            {
+                return solutionFolder;
+            }
+
+            var lastRepo = StartFolder(null, lastConfig, path => false);
+            return string.IsNullOrEmpty(lastRepo) ? null : Path.GetDirectoryName(lastRepo);
+        }
+
+        /// <summary>
+        /// True when the folder, or a folder above it, is a Git working copy: it holds a
+        /// `.git` file (a worktree or a submodule) or a `.git` folder with a HEAD in it. A
+        /// stray empty `.git` folder is not a repository, to git or to this. Only looks; the
+        /// one question asked of the disk is whether a file exists.
+        /// </summary>
+        public static bool IsInsideGitRepo(string folder, Func<string, bool> fileExists)
+        {
+            var current = (folder ?? string.Empty).Trim();
+            if (current.Length > 3)
+            {
+                current = current.TrimEnd('\\', '/');
+            }
+
+            // A path has far fewer levels than this; the count only guards against a loop.
+            for (var level = 0; !string.IsNullOrEmpty(current) && level < 128; level++)
+            {
+                var git = Path.Combine(current, ".git");
+                if (fileExists(git) || fileExists(Path.Combine(git, "HEAD")))
+                {
+                    return true;
+                }
+
+                current = Path.GetDirectoryName(current);
+            }
+
+            return false;
+        }
     }
 }

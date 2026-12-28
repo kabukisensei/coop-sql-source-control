@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -15,11 +16,19 @@ namespace CoopSqlSourceControl.Core
     public sealed class CliResult
     {
         public CliResult(int exitCode, JObject json, string errorKind, string errorMessage)
+            : this(exitCode, json, errorKind, errorMessage, null, null, null)
+        {
+        }
+
+        public CliResult(int exitCode, JObject json, string errorKind, string errorMessage, string errorCode, string errorTarget, string errorAction)
         {
             ExitCode = exitCode;
             Json = json;
             ErrorKind = errorKind;
             ErrorMessage = errorMessage;
+            ErrorCode = errorCode;
+            ErrorTarget = errorTarget;
+            ErrorAction = errorAction;
         }
 
         public int ExitCode { get; }
@@ -30,6 +39,15 @@ namespace CoopSqlSourceControl.Core
         public string ErrorKind { get; }
 
         public string ErrorMessage { get; }
+
+        /// <summary>The Entra error code sqlsc kept (AADSTS70043), or "timeout" for a sign-in that ran out of time; null when there is none or sqlsc is older.</summary>
+        public string ErrorCode { get; }
+
+        /// <summary>The name of the target the error is about; null when sqlsc did not say.</summary>
+        public string ErrorTarget { get; }
+
+        /// <summary>What fixes it, when sqlsc knows: "sign_in". Null otherwise.</summary>
+        public string ErrorAction { get; }
 
         /// <summary>True when sqlsc reported `"ok": true`.</summary>
         public bool Ok => Json != null && Json.Value<bool?>("ok") == true;
@@ -59,7 +77,20 @@ namespace CoopSqlSourceControl.Core
             var error = json["error"] as JObject;
             return error == null
                 ? new CliResult(exitCode, json, null, null)
-                : new CliResult(exitCode, json, error.Value<string>("kind"), error.Value<string>("message"));
+                : new CliResult(exitCode, json, error.Value<string>("kind"), error.Value<string>("message"), Text(error, "code"), Text(error, "target"), Text(error, "action"));
+        }
+
+        /// <summary>An optional text field of the error; null when it is absent, empty or not a plain value.</summary>
+        private static string Text(JObject error, string name)
+        {
+            var value = error[name] as JValue;
+            if (value == null || value.Type == JTokenType.Null)
+            {
+                return null;
+            }
+
+            var text = Convert.ToString(value.Value, CultureInfo.InvariantCulture);
+            return string.IsNullOrWhiteSpace(text) ? null : text.Trim();
         }
 
         private static string FirstLines(string text)
