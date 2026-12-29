@@ -1455,6 +1455,8 @@ def run_update(
     if not plan.steps and not before and not (result and result.failed):
         if kept:
             console.print("[green]✓[/] Nothing to apply from the repo.")
+        elif state.unread:
+            console.print(f"Nothing was applied; {len(state.unread)} file(s) could not be compared (see below).")
         else:
             console.print("[green]✓[/] Nothing to do; the database already matches the repo.")
         if recorded:
