@@ -1590,12 +1590,14 @@ def checkout(
         granted, conflicts = _guarded(
             opts, lambda: session.store.acquire(keys, repo=session.repo, who=session.who, note=note)
         )
+    warnings = list(getattr(session.store, "warnings", ()))
     payload = {
         "command": "checkout",
         **session.header(),
         "created_lock_table": created,
         "checked_out": [_key_json(k) for k in granted],
         "conflicts": [lock.to_json() for lock in conflicts],
+        "warnings": warnings,
     }
     if opts.as_json:
         sys.stdout.write(json.dumps({"ok": not conflicts, **payload}, indent=2) + "\n")
@@ -1606,6 +1608,7 @@ def checkout(
             console.print(f"[green]✓[/] Checked out {escape(key.display)} to {escape(session.who)}")
         for lock in conflicts:
             console.print(f"[red]✗[/] {escape(lock.key.display)} is checked out by {_lock_owner_text(lock)}")
+        _print_warnings(warnings)
     if conflicts:
         sys.exit(1)
 
@@ -1860,20 +1863,34 @@ def guard(opts: Opts, action: str, target_name: str | None) -> None:
     except (ConfigError, ConnectError) as exc:
         fail_connect(opts, exc)
         raise
+    warnings: list[str] = []
     try:
         cur = conn.cursor()
         if action == "install":
-            _guarded(opts, LockStore(conn, transactional=True).ensure)
+            store = LockStore(conn, transactional=True)
+            _guarded(opts, store.ensure)
+            warnings = list(store.warnings)
             try:
                 cur.execute(locks.GUARD_SQL)
             except Exception as exc:  # pyodbc.Error
                 fail(opts, "permission", f"Could not create the guard trigger: {_first_error_line(exc)}")
+            # The trigger ensure() could not read or update has just been replaced.
+            warnings = [warning for warning in warnings if warning != locks.TRIGGER_PERMISSION_WARNING]
         elif action == "remove":
             cur.execute(locks.GUARD_DROP)
         installed = bool(cur.execute(locks.GUARD_EXISTS).fetchone()[0])
     finally:
         conn.close()
-    emit(opts, {"command": "guard", "action": action, "target": target.summary(), "installed": installed})
+    emit(
+        opts,
+        {
+            "command": "guard",
+            "action": action,
+            "target": target.summary(),
+            "installed": installed,
+            "warnings": warnings,
+        },
+    )
     if opts.as_json:
         return
     if installed:
@@ -1883,6 +1900,7 @@ def guard(opts: Opts, action: str, target_name: str | None) -> None:
         )
     else:
         console.print(f"The edit guard is off in {escape(target.database)}.")
+    _print_warnings(warnings)
 
 
 # --- lock plumbing -------------------------------------------------------------------
