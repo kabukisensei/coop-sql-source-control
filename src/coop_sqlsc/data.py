@@ -12,10 +12,15 @@ matched on the primary key. Values are read through CONVERT on the server so
 every type writes the same text every time (dates in ISO 8601, floats with
 all 17 digits), and the same text is what a later read produces after the
 script has run.
+
+An identity value can be inserted but never updated, so a table whose identity
+column is outside the match key is refused (#129): a row matched on the key
+would keep its own identity value while the run reads as applied.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -117,12 +122,21 @@ def track_columns(conn: Any, key: ObjectKey) -> tuple[list[DataColumn], list[str
     # Rows are matched on the key in the script's own rows: a key column the script
     # does not hold would leave the MERGE matching on a column it never selects (#84).
     missing = [c for c in key_columns if c in left_out]
+    what = "primary key" if first[0] == "PK" else f"unique constraint {first[1]}"
     if missing:
-        what = "primary key" if first[0] == "PK" else f"unique constraint {first[1]}"
         raise DataError(
             f"{key.display}'s {what} uses "
             + ", ".join(f"{c} ({left_out[c]})" for c in missing)
             + ", which static data cannot hold, so its rows cannot be matched."
+        )
+    outside = [c.name for c in columns if c.identity and c.name not in key_columns]
+    if outside:
+        column = ", ".join(outside)
+        raise DataError(
+            f"{key.display} has an identity column ({column}) outside its {what} ({', '.join(key_columns)}). SQL "
+            f"Server cannot update an identity value, so a row matched on the key would keep its own {column}. It "
+            f"needs a migration script that makes {column} part of the primary key (or a plain column), or "
+            "`sqlsc data remove` to stop tracking the rows."
         )
     return columns, key_columns
 
@@ -193,6 +207,36 @@ def _key_match(col: DataColumn) -> str:
     if not col.nullable:
         return f"{ref[0]} = {ref[1]}"
     return f"({ref[0]} = {ref[1]} OR ({ref[0]} IS NULL AND {ref[1]} IS NULL))"
+
+
+_SOURCE_COLUMN = re.compile(r"^\s+,?CAST\(v\.(?P<name>.+) AS .+\) AS (?P=name)$")
+_UPDATED_COLUMN = re.compile(r"^\s+,?(?P<name>.+) = source\.(?P=name)$")
+
+
+def identity_outside_key(text: str) -> list[str]:
+    """The identity columns a data script inserts but does not match rows on (as the
+    script writes them), read from the script itself: a file an earlier sqlsc wrote can
+    have this shape whatever the database it is applied to looks like. Every other
+    column is in the ON clause or the UPDATE, so what is in neither is the identity."""
+    if identity_off(text) is None:
+        return []
+    lines = text.split("\n")
+    match_on = next((line for line in lines if line.startswith("ON ")), "")
+    updated = {m["name"] for line in lines if (m := _UPDATED_COLUMN.match(line))}
+    columns = [m["name"] for line in lines if (m := _SOURCE_COLUMN.match(line))]
+    return [c for c in columns if c not in updated and f"target.{c} = source.{c}" not in match_on]
+
+
+def held_reason(text: str) -> str | None:
+    """Why this data script cannot be applied; None when it can."""
+    outside = identity_outside_key(text)
+    if not outside:
+        return None
+    return (
+        f"the file's rows have an identity column ({', '.join(outside)}) outside the key they are matched on. SQL "
+        "Server cannot update an identity value, so a matched row would keep its own. It needs a migration script "
+        "that makes the identity column part of the primary key (or a plain column), then the file scripted again"
+    )
 
 
 def identity_off(text: str) -> str | None:

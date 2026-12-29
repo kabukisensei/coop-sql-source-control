@@ -374,7 +374,7 @@ def load(start: Path | None = None, *, config_path: Path | None = None, config_t
         folder=_text(raw.get("folder")) or "database",
         layout=_text(raw.get("layout")).lower(),
         default_target=_text(raw.get("target")),
-        targets=_mapping(raw.get("targets"), f"`targets` in {path.name}"),
+        targets=_named(_mapping(raw.get("targets"), f"`targets` in {path.name}"), f"`targets` in {path.name}"),
     )
     if config.layout and config.layout not in ("type", "schema"):
         raise ConfigError(f"`layout` in {path.name} must be `type` or `schema`, not '{config.layout}'.")
@@ -387,7 +387,8 @@ def load(start: Path | None = None, *, config_path: Path | None = None, config_t
     if coop is not None:
         contract = _read_yaml(coop)
         sql_targets = _mapping(contract.get("sql_targets"), "`sql_targets` in .coop/project.yml")
-        config.coop_targets = {k: v for k, v in sql_targets.items() if isinstance(v, dict)}
+        entries = {k: v for k, v in sql_targets.items() if isinstance(v, dict)}
+        config.coop_targets = _named(entries, "`sql_targets` in .coop/project.yml")
         config.coop_path = coop
         config.coop_tenant_id = _text(
             _mapping(contract.get("fabric"), "`fabric` in .coop/project.yml").get("tenant_id")
@@ -410,29 +411,45 @@ def write_new(
 ) -> None:
     """Writes a new sqlsc.yml. `locks_target` and `locks_entry` add a second target, the
     shared checkout database, and the `locks: target:` that names it; the working target
-    (`target`) is written exactly as without them."""
+    (`target`) is written exactly as without them. Raises ConfigError, and writes nothing,
+    when the file would not read back as what was asked for (#128)."""
     lines = [
         "# coop-sql-source-control: links this repo to a database.",
         f"folder: {_yaml_text(folder)}",
     ]
     if layout:
         lines.append(f"layout: {layout}")
-    lines.append(f"target: {target}")
+    lines.append(f"target: {_yaml_text(target)}")
     for key, names in (filters or {}).items():
         lines.append(f"{key}: {_yaml_scalar(list(names))}")
     entries = {name: entry for name, entry in ((target, target_entry), (locks_target, locks_entry)) if entry}
     if entries:
         lines.append("targets:")
     for name, entry in entries.items():
-        lines.append(f"  {name}:")
+        lines.append(f"  {_yaml_text(name)}:")
         for key, value in entry.items():
             if value in (None, ""):
                 continue
             lines.append(f"    {key}: {_yaml_scalar(value)}")
     if locks_target and locks_entry:
         lines.append("locks:")
-        lines.append(f"  target: {locks_target}")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        lines.append(f"  target: {_yaml_text(locks_target)}")
+    text = "\n".join(lines) + "\n"
+    expected: dict[str, Any] = {"folder": folder, "target": target, **(filters or {})}
+    if layout:
+        expected["layout"] = layout
+    if entries:
+        expected["targets"] = {n: {k: v for k, v in e.items() if v not in (None, "")} for n, e in entries.items()}
+    if locks_target and locks_entry:
+        expected["locks"] = {"target": locks_target}
+    # Names are read without the spaces around them, so one that has any would not be found.
+    names = [target, *entries]
+    if any(not name or name != _text(name) for name in names) or not _reads_as(text, expected):
+        raise ConfigError(
+            f"A setting for {path.name} would not read back as it was given. Use target names, a folder, a server "
+            "and a database without line breaks or surrounding spaces."
+        )
+    path.write_text(text, encoding="utf-8")
 
 
 def password_for(target: Target) -> str:
@@ -463,6 +480,19 @@ def _mapping(value: Any, what: str) -> dict[str, Any]:
     return value
 
 
+def _named(entries: dict[Any, Any], what: str) -> dict[str, Any]:
+    """The entries, when every name is text. YAML reads an unquoted 2026, on or null as a
+    number, true or nothing: no command could name that target, and earlier versions
+    of `init` wrote such names unquoted (#128)."""
+    for name in entries:
+        if not isinstance(name, str):
+            raise ConfigError(
+                f"{what} has a target name that YAML reads as {name!r}, not as text. Put the name in quotes "
+                "there (names such as 2026, on and null need them), and wherever `target:` names it."
+            )
+    return entries
+
+
 def _schema_list(value: Any, what: str) -> frozenset[str]:
     if value is None:
         return frozenset()
@@ -477,6 +507,13 @@ def _text(value: Any) -> str:
     return str(value).strip() if value is not None else ""
 
 
+def _reads_as(text: str, expected: dict[str, Any]) -> bool:
+    try:
+        return yaml.safe_load(text) == expected
+    except yaml.YAMLError:
+        return False
+
+
 def _yaml_text(value: str) -> str:
     """A string as one YAML scalar on one line: plain when it reads back as itself
     (`database`, `Sales DB`), quoted when it would not (`true`, `2024`, `a #b`)."""
@@ -487,4 +524,5 @@ def _yaml_text(value: str) -> str:
 def _yaml_scalar(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
-    return yaml.safe_dump(value, default_flow_style=True).strip().removesuffix("...").strip()
+    # One line: a long value wrapped at the default width would continue outside its block.
+    return yaml.safe_dump(value, default_flow_style=True, width=1_000_000).strip().removesuffix("...").strip()

@@ -179,7 +179,8 @@ def test_a_target_name_the_dialog_refuses_would_not_read_back(tmp_path, name):
         survived = config.load(config_path=path).target().name == name
     except Exception:  # a ConfigError at best; a YAML word is not even that
         survived = False
-    assert not survived
+    # Until #128 none of these survived. `init` quotes them now; the dialog's rule is still the stricter one.
+    assert survived
 
 
 # --- the add-in's own files, as far as they can be checked without building them ----------------

@@ -264,6 +264,7 @@ def init(
     path = (opts.config_path or Path.cwd() / config_mod.CONFIG_NAME).resolve()
     if path.exists() and not force:
         fail(opts, "config", f"{path} already exists. Use --force to replace it.")
+    target_name = target_name.strip()  # read back without the spaces around it
     locks_target, locks_entry = _locks_host(
         opts, target_name, locks_server, locks_database, locks_kind, locks_auth, locks_name
     )
@@ -310,16 +311,20 @@ def init(
             f"{folder} already holds files in the `{found}` layout; `--layout {layout}` would not read them.",
         )
     chosen = layout or found or layout_mod.SCHEMA_LAYOUT
-    config_mod.write_new(
-        path,
-        folder=folder,
-        target=target_name,
-        target_entry=entry,
-        filters=filters,
-        layout=chosen,
-        locks_target=locks_target,
-        locks_entry=locks_entry,
-    )
+    try:
+        config_mod.write_new(
+            path,
+            folder=folder,
+            target=target_name,
+            target_entry=entry,
+            filters=filters,
+            layout=chosen,
+            locks_target=locks_target,
+            locks_entry=locks_entry,
+        )
+    except ConfigError as exc:
+        fail(opts, "config", f"{exc} Nothing was written.")
+        raise
     use_layout(chosen)
     attributes = path.parent / ".gitattributes"
     if not attributes.exists():
@@ -1450,6 +1455,8 @@ def run_update(
     if not plan.steps and not before and not (result and result.failed):
         if kept:
             console.print("[green]✓[/] Nothing to apply from the repo.")
+        elif state.unread:
+            console.print(f"Nothing was applied; {len(state.unread)} file(s) could not be compared (see below).")
         else:
             console.print("[green]✓[/] Nothing to do; the database already matches the repo.")
         if recorded:

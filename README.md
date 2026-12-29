@@ -419,8 +419,9 @@ off each other's work:
   a view, procedure, function or trigger whose definition comes back empty
   (`WITH ENCRYPTION`, or a login without `VIEW DEFINITION` on it), and a
   tracked static-data table that is still there but whose rows cannot be read
-  as static data (it lost its primary key, gained a `geometry` column, or its
-  key uses a computed or `timestamp` column, which static data does not hold). Its
+  as static data (it lost its primary key, gained a `geometry` column, its
+  key uses a computed or `timestamp` column, which static data does not hold, or it
+  has an identity column outside its key, see *Static data*). Its
   file, HEAD and its sync record stay as they are, it is listed under `unread`,
   and it is compared again once it can be read. A dropped object or table is
   still a deletion; `sqlsc data remove` still stops tracking a table's rows.
@@ -622,7 +623,10 @@ sqlsc init --target dev --kind synapse_serverless --server "<workspace>-ondemand
 
 Supply both `--locks-server` and `--locks-database`. The checkout target needs
 a distinct name (`--locks-name`, default `checkout-locks`) and a kind that holds
-tables (`--locks-kind`, default `azure_sql`). `--locks-auth` defaults to
+tables (`--locks-kind`, default `azure_sql`). `init` puts a target name that YAML
+would read as something else (`2026`, `on`, `null`) in quotes. Do the same when you
+edit the file by hand: sqlsc stops with a configuration error on such a name without
+quotes. `--locks-auth` defaults to
 `windows` for SQL Server and `entra` for the other supported kinds. SQL
 authentication needs a `user` in the checkout target, which these flags cannot
 set. Configure that target in `sqlsc.yml` if it needs SQL authentication.
@@ -718,7 +722,8 @@ control as well as their structure. `sqlsc data add sales.Status` writes
 The file is a single `MERGE` that makes the table hold exactly its rows: missing
 rows are inserted, differing ones updated, extra ones deleted, matched on the
 primary key (or the first unique constraint; a table with neither cannot be
-tracked). Identity values are kept with `IDENTITY_INSERT`. Values are written so
+tracked). Identity values are kept with `IDENTITY_INSERT`, and an identity column
+has to be part of that key (see below). Values are written so
 that the same rows always give the same file: dates in ISO 8601, floats with all
 17 digits, line breaks inside a value as `NCHAR(13)`/`NCHAR(10)` (`CHAR(13)`/
 `CHAR(10)` in a `varchar` or `char` column; a file written with `NCHAR` there
@@ -728,6 +733,26 @@ are case-sensitive, so `'Ok'` changed to `'OK'` is a change. Computed and
 columns cannot be tracked. Static data suits small tables; `sqlsc` warns above
 1,000 rows. When one tracked table refers to another, `get-latest` retries the
 `MERGE` until the order works out, inside the same transaction.
+
+**An identity column outside the key cannot be tracked**, for example `Code int
+PRIMARY KEY` next to `Id int IDENTITY`. SQL Server can insert an identity value but
+never update one, so a row that matches on `Code` would keep its own `Id`, and the
+table would not hold exactly the file's rows. sqlsc does not delete and insert the row
+again instead, because foreign keys and other references may use its `Id`.
+
+- `sqlsc data add` refuses such a table and writes nothing.
+- A table that is already tracked is held, with a warning: `script`, `commit`,
+  `get-latest` and `deploy` leave its file and its rows as they are, even where the
+  values agree today.
+- A data file an earlier version wrote for such a table is also held back
+  (`held_back` in `--json`) when the database's own table is fine or does not exist
+  yet, so a new database gets the table without those rows.
+
+To keep the rows in source control, write a migration script that makes the identity
+column the primary key (a `UNIQUE` constraint can keep `Code` unique) or replaces it
+with a plain column, then script the table's data again. On each database the rows
+follow on the run after the one that changes the key. Otherwise `sqlsc data remove`
+stops tracking them.
 
 ## Releasing to test and prod
 

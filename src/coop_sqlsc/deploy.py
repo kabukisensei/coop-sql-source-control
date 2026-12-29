@@ -16,8 +16,9 @@ repo's side:
   place, retried like code objects when one lookup table refers to another.
 
 Changes that cannot be made safely by ALTER (a new IDENTITY, a changed
-computed column, an unnamed constraint that was removed) are reported as
-needing a hand-written migration and left out; everything else still runs.
+computed column, an unnamed constraint that was removed, static data with an
+identity column outside its match key) are reported as needing a hand-written
+migration and left out; everything else still runs.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from typing import Any
 from . import migrations
 from .compare import CHANGED, DELETED, NEW, Change, _column_units
 from .config import Target
-from .data import identity_off
+from .data import held_reason, identity_off
 from .locks import CREATE_SCHEMA
 from .migrations import BEFORE, Migration
 from .objects import ObjectKey, batches
@@ -279,6 +280,8 @@ def _column_used_guard(obj: str, column: str, where: str, lit: Callable[[str], s
 
 
 def _data_step(key: ObjectKey, text: str) -> Step:
+    if why := held_reason(text):
+        return Step(key, "manual", PH_DATA, [], [why])
     off = identity_off(text)
     return Step(key, "data", PH_DATA, batches(text), cleanup=[off] if off else [])
 
