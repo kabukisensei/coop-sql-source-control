@@ -24,6 +24,7 @@ from .cli import (
     _first_error_line,
     _key_json,
     _load_config,
+    _print_warnings,
     _read_state,
     _target,
     console,
@@ -315,7 +316,7 @@ def migrations(ctx: click.Context, target_name: str | None) -> None:
     if ctx.invoked_subcommand is not None:
         return
     opts: Opts = ctx.obj
-    state = _read_state(opts, target_name)
+    state = _read_state(opts, target_name, read_only=True)
     pending = {m.id for m in state.pending_migrations()}
     edited = {m.id for m in migrations_mod.edited(state.migrations, state.applied)}
     rows = []
@@ -336,6 +337,7 @@ def migrations(ctx: click.Context, target_name: str | None) -> None:
             f"No migration scripts in {escape(str(state.scripts_dir / migrations_mod.FOLDER))}. "
             "[bold]sqlsc migrations add <name>[/] starts one."
         )
+        _print_warnings(state.warnings)
         return
     table = RichTable(show_header=True, header_style="bold", box=None, pad_edge=False)
     for col in ("Script", "Runs", "State", "Applied (UTC)", "By"):
@@ -357,6 +359,7 @@ def migrations(ctx: click.Context, target_name: str | None) -> None:
             f"[red]![/] {len(edited)} edited after running: a database that has run a script never runs it "
             "again. Put the further change in a new script."
         )
+    _print_warnings(state.warnings)
 
 
 @migrations.command("add")

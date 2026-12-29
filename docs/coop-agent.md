@@ -149,7 +149,9 @@ sides: show the diff and ask), or `unknown` (never seen in sync). `commit`
 leaves `repo` and `both` objects alone and lists them under `held_back`;
 `get-latest` leaves `database` and `both` objects alone and lists them under
 `kept`. Each entry carries a `reason`. An object dropped on one side and
-edited on the other is `both`, never a plain deletion. `checkin` keeps its
+edited on the other is `both`, never a plain deletion. When that record cannot be
+read or saved (a read-only checkout), `status`, `diff`, `migrations`,
+`script --dry-run` and `get-latest --dry-run` still answer `ok: true` and say so in `warnings`. `checkin` keeps its
 `held_back` objects checked out and answers `ok: false`. `--force` on either command overrides
 that, so only pass it when the person has chosen a side.
 

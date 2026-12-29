@@ -742,7 +742,7 @@ PREPARED_BY_OPTION = click.option(
 @click.pass_obj
 def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | None) -> None:
     """Show which objects differ between the database and the repo, and who has them checked out."""
-    state = _read_state(opts, target_name)
+    state = _read_state(opts, target_name, read_only=True)
     differences = state.changes()
     # Files that already match the database but are not committed yet (from `script`,
     # `data add` or an applied edit) count too: commit takes them, so status shows them.
@@ -839,7 +839,7 @@ def status(opts: Opts, target_name: str | None, exit_code: bool, as_user: str | 
 @click.pass_obj
 def diff(opts: Opts, objects: tuple[str, ...], target_name: str | None, context: int) -> None:
     """Show the text differences, for all objects or the ones named (e.g. dbo.Customer)."""
-    state = _read_state(opts, target_name)
+    state = _read_state(opts, target_name, read_only=True)
     changes = _filter(state.changes(), objects)
     items = [{**c.to_json(), "diff": c.unified_diff(context=context)} for c in changes]
     emit(opts, {"command": "diff", **state.header(), "changes": items, "warnings": state.warnings})
@@ -854,6 +854,7 @@ def diff(opts: Opts, objects: tuple[str, ...], target_name: str | None, context:
             raise
         for change in pending:
             console.print(f"  {escape(change.key.display)}: {_side_note(change)} ([bold]sqlsc commit[/]).")
+        _print_warnings(state.warnings)
         return
     for change, item in zip(changes, items, strict=True):
         style = ACTION_STYLE[change.action]
@@ -882,7 +883,7 @@ def script(opts: Opts, objects: tuple[str, ...], target_name: str | None, dry_ru
     away. So is every file that differs while there is no sync record yet (a fresh
     clone): sqlsc cannot tell which side changed. Naming an object is the decision
     that the database's side wins."""
-    state = _read_state(opts, target_name)
+    state = _read_state(opts, target_name, read_only=dry_run)
     if not dry_run:
         _refuse_other_layout(opts, state)
     changes = _filter(state.changes(), objects)
@@ -897,7 +898,8 @@ def script(opts: Opts, objects: tuple[str, ...], target_name: str | None, dry_ru
         if not dry_run:
             _write_from_database(state, change)
         written.append(change.to_json())
-    state.sync.save()
+    if not dry_run:
+        state.sync.save()
     emit(
         opts,
         {
@@ -1273,7 +1275,7 @@ def get_latest(
     applying the repo's version would wipe uncommitted work: commit them first,
     or --force to overwrite them.
     """
-    state = _read_state(opts, target_name)
+    state = _read_state(opts, target_name, read_only=dry_run or output is not None)
     if not (dry_run or output is not None) and state.target.protected:
         protected_message = (
             f"'{state.target.name}' is protected, so get-latest will not change it. Use `sqlsc deploy` for a "
@@ -1453,6 +1455,7 @@ def run_update(
         if recorded:
             console.print("[green]✓[/] Recorded the release in sqlsc.Deployment all the same.")
         _print_kept(kept)
+        _print_warnings(state.warnings)
         return
     if dry_run:
         console.print(Syntax(script_text, "sql", theme="ansi_dark", background_color="default", word_wrap=True))
@@ -2200,6 +2203,10 @@ class State:
     # Dependencies.json as the database would write it now, when the repo tracks it
     # (see dependencies.py); None when it is not tracked or could not be read.
     dependencies: str | None = None
+    # The command writes neither the repo nor the database (status, diff, migrations, the
+    # dry runs, get-latest --output), so a sync record or .gitignore it cannot write is a
+    # warning (#116).
+    read_only: bool = False
 
     def pending_migrations(self) -> list[Migration]:
         if not self.target.caps["tables"] or self.history_error:
@@ -2218,9 +2225,17 @@ class State:
         }
 
     def changes(self) -> list[Change]:
-        """The differences, with the side that moved; also brings the sync record up to date."""
+        """The differences, with the side that moved; also brings the sync record up to date.
+        A `read_only` command takes a record that cannot be saved as a warning, not a
+        failure (#116); a command that writes the repo or the database still fails here."""
         changes = compare(self.db, self.folder, self.sync, held=set(self.unread))
-        self.sync.save()
+        if not self.read_only:
+            self.sync.save()
+        elif problem := self.sync.try_save():
+            self.warnings.append(
+                f"Could not save {self.sync.display_path} ({problem}); "
+                "'Changed in' may read unknown until it can be written."
+            )
         return changes
 
 
@@ -2234,8 +2249,11 @@ def _load_config(opts: Opts) -> config_mod.Config:
         raise  # unreachable; fail exits
 
 
-def _read_state(opts: Opts, target_name: str | None, *, files: dict[str, str] | None = None) -> State:
-    """The database's objects next to the repo's: the working folder, or `files` read from a commit."""
+def _read_state(
+    opts: Opts, target_name: str | None, *, files: dict[str, str] | None = None, read_only: bool = False
+) -> State:
+    """The database's objects next to the repo's: the working folder, or `files` read from a commit.
+    `read_only`: see State.read_only."""
     cfg = _load_config(opts)
     try:
         target = cfg.target(target_name)
@@ -2340,8 +2358,21 @@ def _read_state(opts: Opts, target_name: str | None, *, files: dict[str, str] | 
         warnings.append(migrations_mod.too_long_text(unrecordable))
     # A deploy reads the repo at a commit, not this working copy: no sync record applies.
     sync = SyncRecord.load(cfg.root, target.name) if files is None else SyncRecord(None)
+    if sync.unreadable:
+        warnings.append(
+            f"Could not read {sync.display_path} ({sync.unreadable}), so it counts as no sync record; "
+            "'Changed in' may read unknown until it can be read."
+        )
     if files is None:
-        _ignore_sync_dir(cfg.root)  # repos linked before the sync record existed
+        try:
+            _ignore_sync_dir(cfg.root)  # repos linked before the sync record existed
+        except OSError as exc:
+            if not read_only:
+                raise
+            warnings.append(
+                f"Could not add .sqlsc/ to .gitignore ({exc.strerror or exc}); "
+                "add that line where it can be written, so the sync record stays out of git."
+            )
     return State(
         cfg,
         target,
@@ -2357,6 +2388,7 @@ def _read_state(opts: Opts, target_name: str | None, *, files: dict[str, str] | 
         unread=unread,
         incomplete=incomplete,
         other_layout=foreign,
+        read_only=read_only,
     )
 
 
