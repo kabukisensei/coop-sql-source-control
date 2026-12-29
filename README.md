@@ -352,6 +352,15 @@ remembers what the repo and each database last agreed on, per object, in
 Redgate's working base). Every `status`, `script`, `commit` and `get-latest`
 brings it up to date, so nothing has to be run to start it.
 
+On a checkout sqlsc cannot write (a read-only CI workspace or container mount, a
+`.sqlsc/` that belongs to another user), `status`, `diff`, `migrations`,
+`script --dry-run` and `get-latest --dry-run` or `--output` answer as usual and add a
+warning that the record could not be read or saved, or that `.sqlsc/` could not be
+added to `.gitignore`; the exit code stays what the comparison gives. `script`,
+`commit`, `checkin` and `get-latest` without those options still fail when the record
+cannot be saved, sometimes after they have written an object file or updated the
+database, so make `.sqlsc/` writable before running them.
+
 `status` then shows a *Changed in* column: **Database** (commit it), **Repo**
 (get it with `get-latest`) or **Both** (changed on both sides since the last
 sync: `diff` it, then `commit --force` takes the database's version or
