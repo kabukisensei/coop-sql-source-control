@@ -622,7 +622,10 @@ sqlsc init --target dev --kind synapse_serverless --server "<workspace>-ondemand
 
 Supply both `--locks-server` and `--locks-database`. The checkout target needs
 a distinct name (`--locks-name`, default `checkout-locks`) and a kind that holds
-tables (`--locks-kind`, default `azure_sql`). `--locks-auth` defaults to
+tables (`--locks-kind`, default `azure_sql`). `init` puts a target name that YAML
+would read as something else (`2026`, `on`, `null`) in quotes. Do the same when you
+edit the file by hand: sqlsc stops with a configuration error on such a name without
+quotes. `--locks-auth` defaults to
 `windows` for SQL Server and `entra` for the other supported kinds. SQL
 authentication needs a `user` in the checkout target, which these flags cannot
 set. Configure that target in `sqlsc.yml` if it needs SQL authentication.

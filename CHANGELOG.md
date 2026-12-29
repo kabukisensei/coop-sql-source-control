@@ -34,3 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a separate warning says so.
 - A lock table in a Fabric Warehouse keeps its `varchar` columns and is not
   converted: a Warehouse has no `nvarchar` columns, and its `varchar` is UTF-8.
+
+### Fixed
+
+- `sqlsc init` puts target names in quotes when YAML would read them as something
+  else, so `--locks-name 2026` (or `on`, or `null`) gives a working checkout target.
+  Before, init reported success and the next command crashed or listed the working
+  target twice. A setting that would not read back as given is refused before anything
+  is written, and a `sqlsc.yml` or coop contract that already has such a name without
+  quotes gives a configuration error that says to quote it.
