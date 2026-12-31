@@ -172,7 +172,7 @@ def repo(tmp_path, monkeypatch):
                 return fixture.data_columns
             if self.sql == data.KEY_SQL:
                 return fixture.data_keys
-            if self.sql.startswith("SELECT CAST([Id]"):
+            if self.sql.startswith(("SELECT CAST(Id ", "SELECT CAST([Id] ")):
                 return [("1",), ("2",)]
             return []
 

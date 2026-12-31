@@ -73,14 +73,18 @@ def test_commit_still_stops_before_it_changes_anything(repo):  # noqa: F811
     changed = (2, "CREATE VIEW dbo.vT AS SELECT Id, 1 AS One FROM dbo.T", True, True)
     modules = [changed if row == VIEW_ROW else row for row in repo.rows[catalog.MODULES_SQL]]
     repo.rows = {**repo.rows, catalog.MODULES_SQL: modules}
-    result = run(repo, "--json", "commit", "-m", "Read-only")
+    result = run(repo, "--json", "commit", "dbo.vT", "-m", "Read-only")
     assert result.exit_code != 0
     assert isinstance(result.exception, OSError)
     assert repo.git("rev-parse", "HEAD") == head
     assert view_file(repo).read_text(encoding="utf-8") == before
-    # The record can be saved again: the same commit now goes through.
+    # Restoring write access does not restore the baseline. Only the named commit goes through.
     (repo / ".sqlsc").unlink()
-    assert run(repo, "--json", "commit", "-m", "Writable").exit_code == 0
+    retry = run(repo, "--json", "commit", "-m", "Writable")
+    assert retry.exit_code == 0 and json.loads(retry.output)["held_back"][0]["origin"] == "unknown"
+    assert repo.git("rev-parse", "HEAD") == head
+    assert view_file(repo).read_text(encoding="utf-8") == before
+    assert run(repo, "--json", "commit", "dbo.vT", "-m", "Writable").exit_code == 0
     assert repo.git("rev-parse", "HEAD") != head
     assert view_file(repo).read_text(encoding="utf-8") != before
 

@@ -56,11 +56,10 @@ coop-agent calls standalone tools by shelling out and reading JSON, the way its
   repo side changed since the last sync, as `commit` does, and lists it under
   `held_back` with the reason. With no sync record yet (a fresh clone), it holds
   every file that differs (`origin` `unknown`); an object the repo has no file for
-  is still written. `commit` does not hold those: with no sync record it still
-  writes the database's version of a file that differs, so look at `sqlsc status`
-  first on a fresh clone.
-  Scripting the object by name (or `--force`) writes the database's version; an
-  agent does that only after the user says the database's side wins.
+  is still written. `commit` holds unknown differences too. After the user
+  confirms the database's side wins, name the object to `script` or `commit`.
+  Naming it for `commit` does not override checkout, just-pulled or known repo
+  changes. Avoid `--force` for a single object: it bypasses broader protections.
 - `commit` also commits `sqlsc.yml`, `.gitattributes`, `.gitignore` and the
   scripts folder's `.editorconfig` while they are new or changed (listed as
   `setup_files`), so the first baseline commit links

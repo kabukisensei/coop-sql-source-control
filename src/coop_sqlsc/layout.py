@@ -489,6 +489,15 @@ def _kept_pieces(table_text: str) -> str:
     return "".join(piece for batch, piece in batch_pieces(table_text) if extended_property(batch))
 
 
+def table_file_triggers(root: Path, table: ObjectKey) -> set[ObjectKey]:
+    """Triggers a table drop would unlink, without changing their remembered homes."""
+    rel = relative_path(table)
+    path = root / rel
+    if _active != SCHEMA_LAYOUT or not path.is_file():
+        return set()
+    return set(_split_raw(table, normalize(read_sql(path, rel)))[1])
+
+
 def _split_raw(table: ObjectKey, text: str) -> tuple[str, dict[ObjectKey, str]]:
     """split_table_file, with each part as written in the file (blank lines and all)."""
     own: list[str] = []

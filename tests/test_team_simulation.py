@@ -283,9 +283,8 @@ def test_a_fresh_clone_does_not_commit_the_database_over_a_teammates_pushed_edit
     git(team.ada, "push", "-q")
     team.db[V] = V3  # Bob's edit in SSMS
     assert out(run(team.bob, "status"))["changes"][0]["origin"] == "unknown"
-    commit = out(run(team.bob, "commit", "-m", "bob"))
-    # Without a sync record "unknown" would be committed; the pull just changed this
-    # file, which proves the repo moved, so it is held back instead.
+    commit = out(run(team.bob, "commit", "dbo.v", "-m", "bob"))
+    # Explicit selection cannot override a just-pulled change.
     assert commit["git"]["pulled"] == 1 and commit["git"]["pulled_files"] == [team.view_path(V)]
     assert commit["commit"] is None and "pull just brought this file in" in commit["held_back"][0]["reason"]
     assert team.file(team.bob, V) == V2
@@ -380,6 +379,7 @@ def test_a_half_merged_sql_file_is_left_out_until_it_is_resolved(team):
     team.db[W] = W1
     run(team.ada, "commit", "-m", "baseline", "--push")
     team.pull(team.bob)
+    out(run(team.bob, "status"))  # record the matching baseline before the database changes
     marked = "CREATE VIEW dbo.v AS\n<<<<<<< HEAD\nSELECT 2 AS n;\n=======\nSELECT 3 AS n;\n>>>>>>> origin/main\nGO\n"
     (team.bob / "database" / team.view_path(V)).write_text(marked)
     team.db[W] = W2
@@ -400,6 +400,7 @@ def test_other_uncommitted_work_is_left_exactly_as_it_was(team):
     team.db[V] = V1
     run(team.ada, "commit", "-m", "baseline", "--push")
     team.pull(team.bob)
+    out(run(team.bob, "status"))  # record the matching baseline before the database changes
     (team.bob / "README.md").write_text("work in progress\n")
     git(team.bob, "add", "README.md")  # staged, but not sqlsc's business
     (team.bob / "database" / "scratch.sql").write_text("-- not an object file\n")
@@ -585,3 +586,17 @@ def test_checking_in_coops_checkout_marks_the_commit_as_prepared_by_coop(team):
     done = out(run(team.ada, "checkin", "-m", "ada alone"))
     assert done["commit"] and done["prepared_by"] == []
     assert trailers(team.ada) == []
+
+
+def test_fresh_clone_commits_new_objects_but_preserves_an_unknown_edit(team):
+    team.db[V] = V1
+    run(team.ada, "commit", "-m", "baseline", "--push")
+    team.pull(team.bob)
+    write_object(team.bob / "database", V, V2)
+    team.db[W] = W1
+    result = out(run(team.bob, "commit", "-m", "new view"))
+    assert result["commit"] and [f["object"] for f in result["files"]] == ["[dbo].[w]"]
+    assert [h["object"] for h in result["held_back"]] == ["[dbo].[v]"]
+    assert team.file(team.bob, V) == V2
+    paths = git(team.bob, "show", "--name-only", "--format=", "HEAD").stdout.strip()
+    assert paths == "database/" + team.view_path(W)
