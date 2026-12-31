@@ -1714,7 +1714,18 @@ def checkin(
         keeping = {c.key for c in held_back} | set(conflicted) | set(unread)
         to_release = [k for k in keys if k not in keeping]
         released: list[ObjectKey] = []
-        if to_release:
+        release_error = None
+        if to_release and sha:
+            # Git has already committed (and possibly pushed). Preserve that
+            # result if a concurrent Warehouse transaction aborts the release.
+            try:
+                released, _ = session.store.release(to_release, repo=session.repo, who=session.who)
+            except Exception as exc:
+                release_error = (
+                    f"Release not confirmed: {_first_error_line(exc)}. Check `sqlsc locks` and use "
+                    "`sqlsc unlock <object>` only for committed objects still held."
+                )
+        elif to_release:
             released, _ = _guarded(opts, lambda: session.store.release(to_release, repo=session.repo, who=session.who))
     payload = {
         "command": "checkin",
@@ -1732,8 +1743,10 @@ def checkin(
         "not_checked_out": list(unknown),
         "warnings": state.warnings if state is not None else [],
     }
+    if release_error:
+        payload["release_error"] = release_error
     if opts.as_json:
-        ok = not unknown and not held_back and not conflicted and not unread
+        ok = not unknown and not held_back and not conflicted and not unread and not release_error
         sys.stdout.write(json.dumps({"ok": ok, **payload}, indent=2) + "\n")
     else:
         if not keys and not unknown:
@@ -1767,7 +1780,9 @@ def checkin(
             console.print(f"[yellow]![/] {escape(name)} is not checked out by {escape(session.who)}.")
         if state is not None:
             _print_warnings(state.warnings)
-    if unknown or held_back or conflicted or unread:
+        if release_error:
+            console.print(f"[red]![/] {escape(release_error)}")
+    if unknown or held_back or conflicted or unread or release_error:
         sys.exit(1)
 
 

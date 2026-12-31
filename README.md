@@ -513,6 +513,24 @@ set `locks: repo:`.
 A Fabric Lakehouse or Synapse serverless pool cannot hold the table, so those
 need `locks: target:`. The `sqlsc` schema is never scripted or compared.
 
+### Fabric Warehouse checkouts
+
+Upgrade all writers together, including add-ins that invoke sqlsc. Older
+versions bypass the protection. The first checkout or release needs permission
+to create and seed `sqlsc.LockGate`, even with an existing `sqlsc.ObjectLock`.
+Everyone needs SELECT and UPDATE on the gate. Initialize it with one writer
+before teammates resume work. If initialization was interrupted, have an
+administrator pause all writers and check `SELECT TurnNumber FROM sqlsc.LockGate`.
+Only if the table exists and is empty, run `INSERT INTO sqlsc.LockGate (TurnNumber) VALUES (0)`
+once. Verify exactly one row (0 or 1) before retrying.
+
+Warehouse uses [snapshot isolation](https://learn.microsoft.com/en-us/fabric/data-warehouse/transactions).
+Two inserts can both succeed. Each checkout or release therefore updates the
+same gate row inside its transaction. Overlapping changes may conflict even
+across different repos. Check `sqlsc locks` and retry the failed command. If
+older clients left duplicate rows, agree on ownership and have an administrator
+reconcile them before resuming; sqlsc refuses to guess which owner to keep.
+
 ### Upgrading the lock table
 
 This section is about lock tables in SQL Server, Azure SQL and a Fabric SQL

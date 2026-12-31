@@ -79,6 +79,12 @@ class Server:
         return self
 
     def _answer(self, sql: str) -> list[tuple]:
+        if sql == locks.KEY_COUNT:
+            return [(0,)]
+        if sql == locks.GATE_EXISTS:
+            return [(int(self.exists),)]
+        if sql == locks.GATE_READ:
+            return [(0,)]
         if sql == locks.TABLE_EXISTS:
             return [(1 if self.exists else 0,)]
         if sql == locks.LOCK_COLUMNS_SQL:
@@ -333,3 +339,112 @@ def test_a_disabled_key_is_disabled_under_the_name_it_was_recreated_with():
     columns = [LockColumn("SchemaName", "varchar", 128, False)]
     key = IndexArtifact("PK", "PK_old", "primary_key", "CLUSTERED", (IndexedColumn("SchemaName"),), disabled=True)
     assert "ALTER INDEX [PK] ON [sqlsc].[ObjectLock] DISABLE" in migration_statements(columns, indexes=[key])
+
+
+@pytest.mark.parametrize("number", [24556, 24706])
+def test_warehouse_overlapping_checkouts_only_one_commit(number):
+    # Both see a free key. Interleave B just before A commits. Only writes to
+    # the same existing row conflict in this model; plain inserts both stick.
+    committed = []
+    version = 0
+    key = locks.key_from_name("view", "dbo.vNew")
+
+    class Snapshot(Server):
+        def __init__(self):
+            super().__init__()
+            self.pending = []
+            self.updated = False
+
+        def execute(self, sql, *params):
+            if sql == locks.GATE_READ:
+                assert not self.autocommit
+                self.snapshot = version
+            if sql == "UPDATE sqlsc.LockGate SET TurnNumber = 1 - TurnNumber":
+                assert not self.autocommit
+                self.updated = True
+            if sql.startswith("INSERT INTO sqlsc.ObjectLock"):
+                assert not self.autocommit
+                self.pending.append(params)
+            super().execute(sql, *params)
+            if sql == locks.KEY_COUNT:
+                self.rows = [(len(committed),)]
+            elif "FROM sqlsc.ObjectLock" in sql:
+                assert "UPDLOCK" not in sql
+                self.rows = committed.copy()
+            return self
+
+        def commit(self):
+            nonlocal version
+            if self is a and not committed:
+                assert checkout(b, "bob") == ([key], [])
+            if self.updated:
+                if version != self.snapshot:
+                    raise Exception(f"update conflict ({number})")
+                version += 1
+            committed.extend(self.pending)
+            super().commit()
+
+        def rollback(self):
+            self.pending.clear()
+            super().rollback()
+
+    def checkout(conn, who):
+        return _store(conn, "fabric_warehouse").acquire([key, key], repo="r", who=who, note=None)
+
+    a, b = Snapshot(), Snapshot()
+    with pytest.raises(locks.LockError, match="retry"):
+        checkout(a, "alice")
+    assert a.rollbacks == b.commits == 1
+    assert a.autocommit and b.autocommit
+    assert [row[4] for row in committed] == ["bob"]
+    granted, conflicts = checkout(Snapshot(), "alice")
+    assert not granted and [lock.locked_by for lock in conflicts] == ["bob"]
+
+
+@pytest.mark.parametrize("release", [True, False])
+@pytest.mark.parametrize("broken_gate", [True, False])
+def test_warehouse_fails_closed_on_missing_gate_row_or_duplicate_locks(release, broken_gate):
+    class Broken(Server):
+        def _answer(self, sql):
+            if broken_gate and sql == locks.GATE_READ:
+                return []
+            if "FROM sqlsc.ObjectLock" in sql:
+                return [("r", "view", "dbo", "vNew", owner, "login", None, None) for owner in ("bob", "alice")]
+            return super()._answer(sql)
+
+    server = Broken()
+    store = _store(server, "fabric_warehouse")
+    keys = [locks.key_from_name("view", "dbo.vNew")]
+    with pytest.raises(locks.LockError, match="LockGate" if broken_gate else "Duplicate"):
+        if release:
+            store.release(keys, repo="r", who="alice")
+        else:
+            store.acquire(keys, repo="r", who="alice", note=None)
+    assert server.rollbacks == 1 and server.autocommit
+    assert not any(sql.startswith(("DELETE", "INSERT")) for sql in server.ran)
+    assert (locks.GATE_UPDATE in server.ran) is not broken_gate
+
+
+@pytest.mark.parametrize("release", [True, False])
+def test_warehouse_respects_case_insensitive_delete_predicate(release):
+    class Insensitive(Server):
+        def _answer(self, sql):
+            if sql == locks.KEY_COUNT:
+                return [(2 if release else 1,)]
+            if "FROM sqlsc.ObjectLock" in sql:
+                rows = [("r", "view", "dbo", "Foo", "bob", "login", None, None)]
+                if release:
+                    rows.append(("r", "view", "dbo", "foo", "alice", "login", None, None))
+                return rows
+            return super()._answer(sql)
+
+    server = Insensitive()
+    store = _store(server, "fabric_warehouse")
+    keys = [locks.key_from_name("view", "dbo.foo")]
+    with pytest.raises(locks.LockError, match="Ambiguous"):
+        if release:
+            store.release(keys, repo="r", who="alice")
+        else:
+            store.acquire(keys, repo="r", who="alice", note=None)
+    assert not any(sql.startswith(("DELETE", "INSERT")) for sql in server.ran)
+    assert server.rollbacks == 1

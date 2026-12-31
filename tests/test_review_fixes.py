@@ -462,3 +462,19 @@ def test_a_migration_that_turns_an_option_off_turns_it_back_on():
     (step,) = migration_steps([script], "dev", None)
     assert step.statements[-1] == "SET QUOTED_IDENTIFIER ON"
     assert step.cleanup == ["SET QUOTED_IDENTIFIER ON"]
+
+
+def test_checkin_reports_commit_when_release_conflicts(repo, monkeypatch):
+    root, db, _ = repo
+    db[VIEW] = V1
+
+    class Conflict(Store):
+        def release(self, keys, **kwargs):
+            raise cli_mod.LockError("Concurrent Warehouse lock change")
+
+    monkeypatch.setattr(cli_mod, "LockStore", Conflict([_lock(VIEW)]))
+    result = run(root, "--json", "checkin")
+    assert result.exit_code == 1
+    payload = out(result)
+    assert not payload["ok"] and payload["commit"] and not payload["released"]
+    assert "sqlsc unlock" in payload["release_error"]
