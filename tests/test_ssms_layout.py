@@ -569,3 +569,47 @@ def test_commit_and_checkin_name_the_trigger_not_the_table_and_hold_a_shared_fil
     head = _head_objects(tmp_path)
     assert head[TABLE] == TABLE_TEXT and head[TRIGGER].count("SELECT 2") == 1 and head[second].count("SELECT 20") == 1
     assert _git(tmp_path, "status", "--porcelain").strip() == ""
+
+
+@pytest.mark.parametrize("selection", [(), ("dbo.Customer",)])
+def test_commit_cannot_drop_a_table_file_holding_an_unknown_trigger(tmp_path, fake_db, selection):  # noqa: F811
+    _init(tmp_path, "--layout", "schema")
+    fake_db[TABLE] = TABLE_TEXT
+    fake_db[TRIGGER] = TRIGGER_TEXT
+    assert json.loads(run(tmp_path, "commit", "--no-pull").output)["commit"]
+    record = next((tmp_path / ".sqlsc").rglob("*.json"))
+    data = json.loads(record.read_text())
+    del data["objects"]["trigger:dbo.trCustomer"]
+    record.write_text(json.dumps(data))
+    path = tmp_path / "database/dbo/Tables/Customer.sql"
+    before = path.read_bytes()
+    del fake_db[TABLE]
+    fake_db[TRIGGER] = TRIGGER_TEXT.replace("[Customer]", "[Other]")
+    result = json.loads(run(tmp_path, "commit", *selection, "--no-pull").output)
+    assert path.is_file() and path.read_bytes() == before
+    assert result["commit"] is None
+    assert any(h["object"] == TABLE.display and TRIGGER.display in h["reason"] for h in result["held_back"])
+
+
+def test_moved_trigger_must_not_stage_a_held_edit_in_its_destination(tmp_path, fake_db):  # noqa: F811
+    _init(tmp_path, "--layout", "schema")
+    other = ObjectKey("table", "dbo", "Other")
+    moving = ObjectKey("trigger", "dbo", "trMove")
+    fake_db[TABLE] = TABLE_TEXT
+    fake_db[other] = TABLE_TEXT.replace("[Customer]", "[Other]")
+    fake_db[TRIGGER] = TRIGGER_TEXT
+    fake_db[moving] = TRIGGER_TEXT.replace("trCustomer", "trMove").replace("[Customer]", "[Other]")
+    assert json.loads(run(tmp_path, "commit", "--no-pull").output)["commit"]
+    record = next((tmp_path / ".sqlsc/sync").glob("*.json"))
+    data = json.loads(record.read_text())
+    del data["objects"]["trigger:dbo.trCustomer"]
+    record.write_text(json.dumps(data))
+    tables = tmp_path / "database/dbo/Tables"
+    old, new = tables / "Other.sql", tables / "Customer.sql"
+    old.write_text(old.read_text() + "\n")  # scanning a dirty file remembers the old trigger location
+    new.write_text(new.read_text().replace("SELECT 1", "SELECT 42"))
+    before = new.read_bytes()
+    fake_db[moving] = fake_db[moving].replace("[Other]", "[Customer]")
+    result = json.loads(run(tmp_path, "commit", "--no-pull").output)
+    assert not result["commit"] and new.read_bytes() == before
+    assert {h["object"] for h in result["held_back"]} == {TRIGGER.display, moving.display}

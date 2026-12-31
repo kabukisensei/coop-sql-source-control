@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `sqlsc commit` no longer overwrites a differing file with no sync record by
+  default. Review the difference and name the object to take the database's
+  version. `--force` still overrides the hold (#123).
+
 - `sqlsc init` puts target names in quotes when YAML would read them as something
   else, so `--locks-name 2026` (or `on`, or `null`) gives a working checkout target.
   Before, init reported success and the next command crashed or listed the working

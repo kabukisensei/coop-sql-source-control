@@ -977,6 +977,8 @@ def commit(
     So are objects the repo changed since your last sync (a teammate's commit you have
     not applied yet): committing them would overwrite that work with the database's
     older version. Run `sqlsc get-latest` for those, or --force to commit them anyway.
+    With no sync record, a differing file is left alone unless you name the object
+    or pass --force. Naming it does not override a checkout or a just-pulled change.
     When the checkouts cannot be read at all (lock database down, SELECT denied, a bad
     `locks:` target), nothing is committed either: unknown ownership is not "nobody".
 
@@ -1012,9 +1014,23 @@ def commit(
         )
     if not force:
         skipped = [c for c in changes if c.key in held and not _same_user(held[c.key].locked_by, who)]
-        held_back = [c for c in changes if c not in skipped and (not c.from_database or c in pulled)]
+        held_back = [
+            c
+            for c in changes
+            if c not in skipped and (not c.from_database or c in pulled or (c.origin == UNKNOWN and not objects))
+        ]
         changes = [c for c in changes if c not in skipped and c not in held_back]
     changes, shared = _hold_shared_files(state, changes)
+    # A table drop unlinks the entire file. Even a clean file can carry a
+    # trigger we held back or the caller did not select (#123).
+    committing = {c.key for c in changes}
+    for change in changes:
+        if change.key.type == "table" and change.action == DELETED and not change.uncommitted:
+            left = layout_mod.table_file_triggers(state.scripts_dir, change.key) - committing
+            if left:
+                names = ", ".join(sorted(k.display for k in left))
+                shared[change.key] = f"deleting {change.path} would also delete an unselected or held trigger: {names}"
+    changes = [c for c in changes if c.key not in shared]
     held_back += [c for c in differences + pending if c.key in shared and c not in held_back]
     scripts = _uncommitted_migrations(state)
     agents = _prepared_by(prepared_by, [git_ops.agent_of(as_user)])
@@ -1043,7 +1059,9 @@ def commit(
     _print_header(state)
     if git_info.get("pulled"):
         console.print(f"[dim]Pulled {git_info['pulled']} commit(s) from {escape(str(git_info['upstream']))} first.[/]")
-    if not sha:
+    if not sha and (held_back or skipped):
+        console.print("[yellow]![/] Nothing committed; changes were left out.")
+    elif not sha:
         console.print("[green]✓[/] Nothing to commit; the repo already matches the database.")
     else:
         _print_changes(changes)
@@ -2639,6 +2657,11 @@ def _hold_reason(
             "the pull just brought this file in from a teammate's commit and this working copy has no sync "
             "record for it yet; `sqlsc get-latest` applies it (--force commits the database's version instead)"
         )
+    if change.origin == UNKNOWN:
+        return (
+            "no sync record that identifies which side changed; "
+            "diff it, then `sqlsc commit <object>` writes the database's version (--force bypasses checkout checks)"
+        )
     if change.origin == BOTH and change.action != CHANGED:
         return f"{_both_text(change)}; diff it, then --force to commit the database's side"
     if change.origin == BOTH:
@@ -2897,6 +2920,10 @@ def _hold_shared_files(state: State, changes: list[Change]) -> tuple[list[Change
     by_file: dict[str, dict[ObjectKey, str]] = {}
     held: dict[ObjectKey, str] = {}
     for change in changes:
+        # A dirty-file scan can remember a moved trigger at its old table.
+        # Check the actual destination write_object will stage instead.
+        if change.key.type == "trigger" and change.db_text and not change.uncommitted:
+            layout_mod.trigger_home(change.key, change.db_text)
         rel = relative_path(change.key)
         if rel not in by_file:
             by_file[rel] = _objects_vs_head(state, root, rel)

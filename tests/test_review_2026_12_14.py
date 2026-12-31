@@ -188,3 +188,31 @@ def test_script_with_an_incomplete_read_does_not_say_the_repo_matches(repo, rows
     assert out["files"] == [] and out["held_back"] == []
     assert any("SQL Server returned no definition" in w for w in out["warnings"]), "the warnings carry the reason"
     assert view_file(repo).read_text(encoding="utf-8") == before
+
+
+def test_commit_without_sync_record_keeps_hand_edit_across_retries(repo):  # noqa: F811
+    view_file(repo).write_text(HAND_EDIT, encoding="utf-8")
+    _fresh_clone(repo)
+    result = run(repo, "--json", "commit", "--no-pull", "-m", "first")
+    assert result.exit_code == 0, result.output
+    out = json.loads(result.output)
+    assert view_file(repo).read_text(encoding="utf-8") == HAND_EDIT
+    assert out["commit"] is None and not out["files"]
+    (held,) = out["held_back"]
+    assert (held["object"], held["origin"]) == (VIEW.display, UNKNOWN)
+    assert "no sync record" in held["reason"] and "sqlsc commit <object>" in held["reason"]
+    assert "--force" in held["reason"]
+    retry = run(repo, "commit", "--no-pull")
+    assert retry.exit_code == 0 and MATCH not in retry.output and "Left " in retry.output
+    assert view_file(repo).read_text(encoding="utf-8") == HAND_EDIT
+
+
+@pytest.mark.parametrize("choice", ["dbo.vT", "--force"])
+def test_commit_without_sync_record_allows_explicit_overwrite(repo, choice):  # noqa: F811
+    original = view_file(repo).read_text(encoding="utf-8")
+    view_file(repo).write_text(HAND_EDIT, encoding="utf-8")
+    _fresh_clone(repo)
+    result = run(repo, "--json", "commit", "--no-pull", choice)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["held_back"] == []
+    assert view_file(repo).read_text(encoding="utf-8") == original
