@@ -527,7 +527,10 @@ once. Verify exactly one row (0 or 1) before retrying.
 Warehouse uses [snapshot isolation](https://learn.microsoft.com/en-us/fabric/data-warehouse/transactions).
 Two inserts can both succeed. Each checkout or release therefore updates the
 same gate row inside its transaction. Overlapping changes may conflict even
-across different repos. Check `sqlsc locks` and retry the failed command. If
+across different repos. Check `sqlsc locks` and retry only the lock operation.
+If check-in already committed, do not repeat it. Use `sqlsc unlock <object>`
+only for committed objects you still hold. Duplicate checkouts block `commit`
+(even with `--force`) and `checkin` before they write to Git. If
 older clients left duplicate rows, agree on ownership and have an administrator
 reconcile them before resuming; sqlsc refuses to guess which owner to keep.
 
@@ -574,6 +577,10 @@ and a separate warning says so. An old trigger still stops the edit, but may sho
   If ownership changes before release, `checkin` leaves the new owner's checkout
   alone and exits 1. JSON lists those locks in `refused` alongside any successful
   `released` objects and the commit SHA, if any. Do not repeat a completed commit.
+- If a fast-forward changes the working database, checkout database or effective
+  `locks.repo`, or the new settings cannot be verified, `commit` (even `--force`)
+  and `checkin` stop. The pull remains in place. No checkout is released. Review
+  both configurations and confirm ownership with `sqlsc locks` before retrying.
 - Checking out the same object twice is fine; checking out someone else's fails
   with their name, when they took it and their note, and exits 1.
 - An agent working for you checks out as `<agent>:<you>` (coop-agent uses

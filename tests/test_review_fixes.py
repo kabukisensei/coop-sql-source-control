@@ -528,3 +528,23 @@ def test_checkin_reports_commit_when_release_conflicts(repo, monkeypatch):
     payload = out(result)
     assert not payload["ok"] and payload["commit"] and not payload["released"]
     assert "sqlsc unlock" in payload["release_error"]
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_checkin_scrubs_post_commit_failure_and_keeps_commit(repo, monkeypatch, json_output):
+    root, db, _ = repo
+    db[VIEW] = V1
+
+    class Failure(Store):
+        def release(self, keys, **kwargs):
+            raise RuntimeError("driver refused; client_secret=synthetic_redaction_marker")
+
+    monkeypatch.setattr(cli_mod, "LockStore", Failure([_lock(VIEW)]))
+    result = run(root, *(["--json"] if json_output else []), "checkin")
+    assert result.exit_code == 1 and "synthetic_redaction_marker" not in result.output
+    assert "driver refused" in result.output
+    if json_output:
+        payload = out(result)
+        assert not payload["ok"] and not payload["released"] and not payload["refused"]
+        assert payload["commit"] and git(root, "rev-parse", "HEAD").startswith(payload["commit"])
+        assert "Do not repeat" in payload["release_error"]

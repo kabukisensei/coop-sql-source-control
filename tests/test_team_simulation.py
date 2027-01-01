@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
 from coop_sqlsc import cli as cli_mod
@@ -600,3 +601,117 @@ def test_fresh_clone_commits_new_objects_but_preserves_an_unknown_edit(team):
     assert team.file(team.bob, V) == V2
     paths = git(team.bob, "show", "--name-only", "--format=", "HEAD").stdout.strip()
     assert paths == "database/" + team.view_path(W)
+
+
+@pytest.mark.parametrize("args", [("commit",), ("commit", "--force"), ("checkin",), ("checkin", "--no-commit")])
+def test_duplicate_checkouts_stop_before_pull_or_commit(team, monkeypatch, args):
+    team.db[W] = W1
+    assert run(team.ada, "commit", "--push", "-m", "upstream").exit_code == 0
+    team.db[V] = V1
+    before = team.head(team.bob)
+    owners = [Lock("r", V, user, "login", datetime.now(timezone.utc), None) for user in (ADA, BOB)]
+    monkeypatch.setattr(team.locks, "list", lambda repo: owners)
+    result = run(team.bob, *args)
+    assert result.exit_code == 2, result.output
+    error = out(result)["error"]
+    assert error["kind"] == "locks" and "Duplicate" in error["message"]
+    assert team.head(team.bob) == before and team.file(team.bob, W) is None
+    assert team.file(team.bob, V) is None and not git(team.bob, "status", "--porcelain").stdout
+    status = out(run(team.bob, "status"))
+    assert not status["locks"] and any("Duplicate" in w for w in status["warnings"])
+
+
+@pytest.mark.parametrize("command", ["commit", "checkin"])
+def test_duplicate_detected_again_before_writing_files(team, monkeypatch, command):
+    team.db[V] = V1
+    before = team.head(team.bob)
+    mine = Lock("r", V, BOB, "login", datetime.now(timezone.utc), None)
+    snapshots = iter([[mine], [mine, mine]])
+    monkeypatch.setattr(team.locks, "list", lambda repo: next(snapshots))
+    result = run(team.bob, command, "-m", "test")
+    assert result.exit_code == 2 and "Duplicate" in out(result)["error"]["message"]
+    assert team.head(team.bob) == before and team.file(team.bob, V) is None
+
+
+def test_duplicate_stops_no_pull_before_legacy_gitignore_update(team, monkeypatch):
+    ignore = team.bob / ".gitignore"
+    ignore.unlink(missing_ok=True)
+    mine = Lock("r", V, BOB, "login", datetime.now(timezone.utc), None)
+    monkeypatch.setattr(team.locks, "list", lambda repo: [mine, mine])
+    result = run(team.bob, "commit", "--no-pull", "--force")
+    assert result.exit_code == 2 and "Duplicate" in out(result)["error"]["message"]
+    assert not ignore.exists()
+
+
+def test_checkin_keeps_completed_push_if_release_fails(team, monkeypatch):
+    team.db[V] = V1
+    assert run(team.ada, "commit", "--push", "-m", "baseline").exit_code == 0
+    assert run(team.ada, "checkout", "dbo.v").exit_code == 0
+    team.db[V] = V2
+
+    def conflict(*args, **kwargs):
+        raise cli_mod.LockError("Concurrent Warehouse lock change. Retry only the lock operation.")
+
+    monkeypatch.setattr(team.locks, "release", conflict)
+    result = run(team.ada, "checkin", "--push", "-m", "change")
+    payload = out(result)
+    assert result.exit_code == 1 and not payload["ok"]
+    assert payload["pushed"] == "main" and not payload["released"]
+    assert git(team.origin, "rev-parse", "main").stdout.startswith(payload["commit"])
+    assert "Do not repeat" in payload["release_error"] and team.locked_by(V) == ADA
+
+
+def push_lock_config_change(team, change):
+    team.db[V] = V1
+    assert run(team.ada, "commit", "--push", "-m", "baseline").exit_code == 0
+    team.pull(team.bob)
+    assert run(team.bob, "checkout", "dbo.v").exit_code == 0
+    team.db[V] = V2
+    path = team.ada / "sqlsc.yml"
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    target = cfg["target"]
+    if change == "repo":
+        cfg["locks"] = {"repo": "new-scope"}
+        team.locks.acquire([V], repo="new-scope", who=ADA, note=None)
+    elif change == "endpoint":
+        cfg["targets"][target]["database"] = "other"
+    elif change == "lock_target":
+        cfg["targets"]["shared"] = {**cfg["targets"][target], "server": "other"}
+        cfg["locks"] = {"target": "shared"}
+    elif change == "default":
+        cfg["targets"]["other"] = {**cfg["targets"][target], "database": "other"}
+        cfg["target"] = "other"
+    elif change == "malformed":
+        cfg["targets"][target] = 42
+    elif change == "missing":
+        cfg["locks"] = {"target": "missing"}
+    elif change == "equivalent":
+        cfg["locks"] = {"repo": next(iter(team.locks.rows))[0], "target": target}
+        cfg["targets"]["unused"] = {**cfg["targets"][target], "database": "unused"}
+    path.write_text("locks: [" if change == "invalid" else yaml.safe_dump(cfg), encoding="utf-8")
+    git(team.ada, "commit", "-qm", "update settings", "--", "sqlsc.yml")
+    git(team.ada, "push", "-q")
+
+
+@pytest.mark.parametrize("change", ["repo", "endpoint", "lock_target", "default", "missing", "invalid", "malformed"])
+@pytest.mark.parametrize("args", [("checkin",), ("commit",), ("commit", "--force")])
+def test_pull_cannot_switch_lock_scope(team, change, args):
+    push_lock_config_change(team, change)
+    before = team.locks.rows.copy()
+    result = run(team.bob, *args, "--push", "-m", "do not commit")
+    assert result.exit_code == 2, result.output
+    error = out(result)["error"]
+    assert error["kind"] == "locks" and "pull" in error["message"].lower()
+    assert "sqlsc locks" in error["message"] and "retry" in error["message"]
+    assert team.head(team.bob) == team.head(team.ada) == team.head(team.origin)
+    assert team.file(team.bob, V) == V1 and team.locks.rows == before
+    assert not git(team.bob, "status", "--porcelain").stdout
+
+
+@pytest.mark.parametrize("change", ["equivalent", "default"])
+def test_pull_preserves_equivalent_lock_scope(team, change):
+    push_lock_config_change(team, change)
+    result = run(team.bob, "checkin", "--target", "dev", "-m", "safe")
+    assert result.exit_code == 0, result.output
+    assert out(result)["git"]["pulled"] == 1 and out(result)["commit"]
+    assert team.file(team.bob, V) == V2 and not team.locks.rows

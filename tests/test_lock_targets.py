@@ -448,3 +448,24 @@ def test_warehouse_respects_case_insensitive_delete_predicate(release):
             store.acquire(keys, repo="r", who="alice", note=None)
     assert not any(sql.startswith(("DELETE", "INSERT")) for sql in server.ran)
     assert server.rollbacks == 1
+
+
+@pytest.mark.parametrize("number", [24556, 24706, 229])
+def test_rollback_failure_preserves_original_warehouse_error(number):
+    original = denied(number)
+
+    class BrokenRollback(Server):
+        def rollback(self):
+            raise RuntimeError("secondary rollback error")
+
+    server = BrokenRollback(refuse={locks.GATE_UPDATE: original})
+    store = _store(server, "fabric_warehouse")
+    with pytest.raises(Exception) as caught:
+        store.release([], repo="r", who="alice")
+    if number == 229:
+        assert caught.value is original
+    else:
+        assert isinstance(caught.value, locks.LockError) and caught.value.__cause__ is original
+        assert "retry only the lock operation" in str(caught.value)
+    # Never turn autocommit back on after a failed rollback: that could commit pending work.
+    assert not server.autocommit

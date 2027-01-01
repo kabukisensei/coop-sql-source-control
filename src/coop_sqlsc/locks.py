@@ -31,7 +31,7 @@ import getpass
 import re
 import subprocess
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -140,6 +140,18 @@ class Lock:
             "note": self.note,
             "repo": self.repo,
         }
+
+
+def unique_checkouts(rows: Sequence[Lock]) -> dict[ObjectKey, Lock]:
+    """One repo only. Never pick a winner by row order, even for identical owners."""
+    held: dict[ObjectKey, Lock] = {}
+    for lock in rows:
+        if lock.key in held:
+            raise LockError(
+                f"Duplicate checkouts for {lock.key.display}. Reconcile sqlsc.ObjectLock before continuing."
+            )
+        held[lock.key] = lock
+    return held
 
 
 class LockStore:
@@ -367,9 +379,15 @@ class LockStore:
             yield
             self._commit()
         except Exception as exc:
-            self._rollback()
+            # The driver may already have aborted the transaction. A secondary
+            # rollback failure must not hide the original conflict; the session
+            # closes this connection rather than reusing an uncertain transaction.
+            with suppress(Exception):
+                self._rollback()
             if not self.transactional and re.search(r"\((24556|24706)\)", str(exc)):
-                raise LockError("Concurrent Warehouse lock change. Check `sqlsc locks` and retry.") from exc
+                raise LockError(
+                    "Concurrent Warehouse lock change. Check `sqlsc locks` and retry only the lock operation."
+                ) from exc
             raise
 
     def _locked_for_update(self, repo: str) -> list[Lock]:
@@ -389,8 +407,8 @@ class LockStore:
             Lock(r[0], ObjectKey(r[1], "" if r[1] == "schema" else r[2], r[3]), r[4], r[5], r[6], r[7]) for r in rows
         ]
 
-        if not self.transactional and len({lock.key for lock in held}) != len(held):
-            raise LockError("Duplicate Warehouse checkouts. Reconcile sqlsc.ObjectLock for this repo before retrying.")
+        if not self.transactional:
+            unique_checkouts(held)
         return held
 
     def _begin(self) -> None:
