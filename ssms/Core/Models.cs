@@ -209,6 +209,12 @@ namespace CoopSqlSourceControl.Core
         /// <summary>What a screen reader announces for the row (WPF uses ToString).</summary>
         public override string ToString() => Object + " checked out by " + LockedByText;
 
+        public static string RefusedReleaseNote(JObject json)
+        {
+            var refused = ListFrom(json, "refused");
+            return refused.Count == 0 ? string.Empty : " Not released: " + string.Join(", ", refused) + ".";
+        }
+
         public static IList<LockInfo> ListFrom(JObject json, string property)
         {
             var user = json?.Value<string>("user");

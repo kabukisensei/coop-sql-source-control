@@ -1714,8 +1714,11 @@ def checkin(
         keeping = {c.key for c in held_back} | set(conflicted) | set(unread)
         to_release = [k for k in keys if k not in keeping]
         released: list[ObjectKey] = []
+        refused: list[Lock] = []
         if to_release:
-            released, _ = _guarded(opts, lambda: session.store.release(to_release, repo=session.repo, who=session.who))
+            released, refused = _guarded(
+                opts, lambda: session.store.release(to_release, repo=session.repo, who=session.who)
+            )
     payload = {
         "command": "checkin",
         **session.header(),
@@ -1729,11 +1732,12 @@ def checkin(
         "held_back": [{**c.to_json(), "reason": _hold_reason(c, pulled, shared)} for c in held_back]
         + [_conflicted_json(k) for k in conflicted]
         + [_unread_json(k, state.unread[k]) for k in unread],
+        "refused": [lock.to_json() for lock in refused],
         "not_checked_out": list(unknown),
         "warnings": state.warnings if state is not None else [],
     }
+    ok = not (unknown or held_back or conflicted or unread or refused)
     if opts.as_json:
-        ok = not unknown and not held_back and not conflicted and not unread
         sys.stdout.write(json.dumps({"ok": ok, **payload}, indent=2) + "\n")
     else:
         if not keys and not unknown:
@@ -1763,11 +1767,15 @@ def checkin(
                 f"[yellow]![/] Kept {escape(key.display)} checked out, not committed: "
                 f"{escape(_unread_reason(state.unread[key]))}"
             )
+        for lock in refused:
+            console.print(
+                f"[red]![/] Not released: {escape(lock.key.display)} is now checked out by {escape(lock.locked_by)}."
+            )
         for name in unknown:
             console.print(f"[yellow]![/] {escape(name)} is not checked out by {escape(session.who)}.")
         if state is not None:
             _print_warnings(state.warnings)
-    if unknown or held_back or conflicted or unread:
+    if not ok:
         sys.exit(1)
 
 

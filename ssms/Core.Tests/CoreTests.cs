@@ -55,6 +55,27 @@ namespace CoopSqlSourceControl.Core.Tests
 }";
 
         [Fact]
+        public void CheckinRefusalIsAPartialResultNotACommandError()
+        {
+            const string json = @"{""ok"":false,""command"":""checkin"",""commit"":""abc1234"",
+                ""released"":[{""object"":""[dbo].[w]""}],
+                ""refused"":[{""object"":""[dbo].[v]"",""locked_by"":""other@example.com""}]}";
+            var result = CliResult.FromOutput(1, json, string.Empty);
+            Assert.False(result.Ok);
+            Assert.Null(result.ErrorKind);
+            Assert.Equal("abc1234", (string)result.Json["commit"]);
+            Assert.Equal(" Not released: [dbo].[v] checked out by other@example.com.", LockInfo.RefusedReleaseNote(result.Json));
+        }
+
+        [Theory]
+        [InlineData("{}")]
+        [InlineData(@"{""refused"":[]}")]
+        public void CheckinWithoutRefusalsAddsNoWarning(string json)
+        {
+            Assert.Empty(LockInfo.RefusedReleaseNote(CliResult.FromOutput(0, json, string.Empty).Json));
+        }
+
+        [Fact]
         public void ReadsStatus()
         {
             var result = CliResult.FromOutput(0, Status, string.Empty);
