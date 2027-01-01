@@ -237,6 +237,56 @@ def _lock(key: ObjectKey) -> Lock:
     return Lock("fixture", key, "dev@example.com", "dev", datetime.now(), None)
 
 
+class ChangedOwner(Store):
+    def release(self, keys, **kwargs):
+        assert VIEW in keys and not kwargs.get("force")
+        refused = Lock("fixture", VIEW, "other@example.com", "other", datetime.now(), None)
+        return [key for key in keys if key != VIEW], [refused]
+
+
+@pytest.mark.parametrize("undo", [False, True])
+@pytest.mark.parametrize("partial", [False, True])
+def test_checkin_reports_changed_owner_and_partial_release(repo, monkeypatch, undo, partial):
+    root, db, _ = repo
+    other = ObjectKey("view", "dbo", "w")
+    db[VIEW], db[other] = V1, V1.replace("dbo.v", "dbo.w")
+    held = [_lock(VIEW), _lock(other)] if partial else [_lock(VIEW)]
+    monkeypatch.setattr(cli_mod, "LockStore", ChangedOwner(held))
+    result = run(root, "--json", "checkin", *(["--no-commit"] if undo else []))
+    assert result.exit_code == 1
+    payload = out(result)
+    assert payload["ok"] is False and not payload["held_back"] and not payload["not_checked_out"]
+    assert [item["object"] for item in payload["released"]] == ([other.display] if partial else [])
+    assert [(item["object"], item["locked_by"]) for item in payload["refused"]] == [(VIEW.display, "other@example.com")]
+    if undo:
+        assert payload["commit"] is None and not payload["files"]
+    else:
+        assert payload["commit"] and git(root, "rev-parse", "HEAD").startswith(payload["commit"])
+        assert len(payload["files"]) == len(held)
+
+
+def test_checkin_reports_refusal_without_suggesting_force(repo, monkeypatch):
+    root, _, _ = repo
+    monkeypatch.setattr(cli_mod, "LockStore", ChangedOwner([_lock(VIEW)]))
+    result = run(root, "checkin", "--no-commit")
+    assert result.exit_code == 1
+    assert "Not released" in result.output and VIEW.display in result.output and "other@example.com" in result.output
+    assert "--force" not in result.output
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_checkin_without_changes_succeeds(repo, monkeypatch, held):
+    root, db, _ = repo
+    db[VIEW] = V1
+    assert run(root, "--json", "commit", "-m", "baseline").exit_code == 0
+    monkeypatch.setattr(cli_mod, "LockStore", Store([_lock(VIEW)] if held else []))
+    result = run(root, "--json", "checkin")
+    assert result.exit_code == 0
+    payload = out(result)
+    assert payload["ok"] and not payload["commit"] and not payload["refused"]
+    assert len(payload["released"]) == int(held)
+
+
 def test_checkin_keeps_a_conflicted_object_checked_out_and_says_so(repo, monkeypatch):
     root, db, _ = repo
     other = ObjectKey("view", "dbo", "w")

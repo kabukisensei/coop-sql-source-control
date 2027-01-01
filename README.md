@@ -570,7 +570,10 @@ and a separate warning says so. An old trigger still stops the edit, but may sho
   `checkin` cannot commit (the repo changed it too since your last sync, its
   file still has merge conflict markers, or the database did not give sqlsc its
   definition or rows) stays checked out, listed under
-  `held_back`, and `checkin` exits 1; `--no-commit` still releases everything.
+  `held_back`, and `checkin` exits 1; `--no-commit` releases without committing.
+  If ownership changes before release, `checkin` leaves the new owner's checkout
+  alone and exits 1. JSON lists those locks in `refused` alongside any successful
+  `released` objects and the commit SHA, if any. Do not repeat a completed commit.
 - Checking out the same object twice is fine; checking out someone else's fails
   with their name, when they took it and their note, and exits 1.
 - An agent working for you checks out as `<agent>:<you>` (coop-agent uses
