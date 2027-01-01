@@ -17,7 +17,7 @@ import json
 import sys
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -982,12 +982,20 @@ def commit(
     When the checkouts cannot be read at all (lock database down, SELECT denied, a bad
     `locks:` target), nothing is committed either: unknown ownership is not "nobody".
 
-    Before anything is read, the branch is fast-forwarded onto its upstream (a
+    After a checkout preflight, the branch is fast-forwarded onto its upstream (a
     teammate's pushed commits come in first, so the commit builds on them and the
     push cannot be rejected); --no-pull skips that. A detached HEAD, a merge in
     progress, unresolved conflicts or a missing git identity stop the commit.
     """
-    git_info = _ready_to_commit(opts, _load_config(opts), pull=not no_pull)
+    cfg = _load_config(opts)
+
+    def before_write() -> None:
+        # Even before staging, a pull can change HEAD and a catalog read can
+        # update .gitignore. Check now and again against the post-pull config.
+        preflight = State(cfg, _target(opts, cfg, target_name), {}, {}, [])
+        _guarded(opts, lambda: _peek_locks(preflight, as_user))
+
+    git_info = _ready_to_commit(opts, cfg, target_name, pull=not no_pull, before_write=before_write)
     state = _read_state(opts, target_name)
     if git_info.get("identity_warning"):
         state.warnings.append(git_info["identity_warning"])
@@ -999,7 +1007,7 @@ def commit(
         fail(opts, "encoding", str(exc))
         raise
     changes = _filter(differences + pending, objects)
-    held, who, unreadable = _peek_locks(state, as_user)
+    held, who, unreadable = _guarded(opts, lambda: _peek_locks(state, as_user))
     skipped: list[Change] = []
     held_back: list[Change] = []
     pulled = _just_pulled(changes, git_info)
@@ -1083,7 +1091,52 @@ def commit(
     _print_warnings(state.warnings)
 
 
-def _ready_to_commit(opts: Opts, cfg: config_mod.Config, *, pull: bool) -> dict[str, Any]:
+def _checkout_scope(cfg: config_mod.Config, target_name: str | None) -> tuple[Any, ...]:
+    """Compare effective endpoints without opening a pulled target or looking it up in Fabric."""
+
+    def endpoint(name: str | None) -> tuple[Any, ...]:
+        target = cfg.target(name, lookup=False)
+        # Source file and schema filters do not identify the checkout database.
+        target = replace(target, source="", include_schemas=frozenset(), ignore_schemas=frozenset())
+        if target.server != config_mod.SERVER_NOT_LOOKED_UP:
+            return (target,)
+        entry = {**cfg.coop_targets.get(target.name, {}), **cfg.targets.get(target.name, {})}
+        return target, entry.get("workspace_id"), entry.get("item_id")
+
+    working = endpoint(target_name)
+    return working, endpoint(cfg.lock_target) if cfg.lock_target else working
+
+
+def _check_pulled_scope(opts: Opts, cfg: config_mod.Config, target_name: str | None, repo_id: str) -> None:
+    # The pull already happened. Never carry a pre-pull checkout across a
+    # namespace change, even for commit --force, or expose raw YAML errors.
+    try:
+        fresh = config_mod.load(config_path=opts.config_path)
+        if (
+            fresh.path == cfg.path
+            and locks.repo_id(fresh.root, fresh.lock_repo) == repo_id
+            and _checkout_scope(fresh, target_name) == _checkout_scope(cfg, target_name)
+        ):
+            return
+    except (ConfigError, ValueError, TypeError, OSError):
+        pass
+    fail(
+        opts,
+        "locks",
+        "The pull succeeded but checkout settings changed or could not be verified. "
+        "Nothing was committed, pushed or released. Review the old and new settings with your team, "
+        "check `sqlsc locks` in both scopes and retry only after confirming ownership.",
+    )
+
+
+def _ready_to_commit(
+    opts: Opts,
+    cfg: config_mod.Config,
+    target_name: str | None,
+    *,
+    pull: bool,
+    before_write: Callable[[], None] | None = None,
+) -> dict[str, Any]:
     """Stops, naming the way out, when git cannot take a commit here (not a repository,
     detached HEAD, merge in progress, unresolved conflicts, no identity); then brings
     the branch up to date with its upstream so the commit lands on a teammate's work
@@ -1100,11 +1153,16 @@ def _ready_to_commit(opts: Opts, cfg: config_mod.Config, *, pull: bool) -> dict[
         if problem:
             fail(opts, "git", f"Not committed: {problem}")
         pulled, paths = 0, []
+        if before_write is not None:
+            before_write()
         if pull and repo.upstream:
+            repo_id = locks.repo_id(cfg.root, cfg.lock_repo)
             try:
                 pulled, paths = git_ops.pull_fast_forward(root, repo.upstream)
             except git_ops.GitError as exc:
                 fail(opts, "git", f"Not committed: {exc} Nothing was changed in the database or the files.")
+            if pulled:
+                _check_pulled_scope(opts, cfg, target_name, repo_id)
         pulled_files = [rel for rel in _under(cfg.scripts_dir, root, paths)]
         return {
             **repo.to_json(),
@@ -1666,9 +1724,15 @@ def checkin(
     """
     cfg = _load_config(opts)
     target = _target(opts, cfg, target_name)
-    git_info = _ready_to_commit(opts, cfg, pull=not no_pull) if not no_commit else {}
     with _lock_session(opts, cfg, target, as_user) as session:
-        mine = [lock for lock in _guarded(opts, lambda: session.store.list(session.repo)) if session.owns(lock)]
+
+        def owned() -> dict[ObjectKey, Lock]:
+            # Validate the whole repo before filtering by owner or object.
+            held = _guarded(opts, lambda: locks.unique_checkouts(session.store.list(session.repo)))
+            return {key: lock for key, lock in held.items() if session.owns(lock)}
+
+        mine = list(owned().values())
+        git_info = _ready_to_commit(opts, cfg, target_name, pull=not no_pull) if not no_commit else {}
         chosen = [lock for lock in mine if not objects or any(matches(lock.key, o) for o in objects)]
         unknown = [o for o in objects if not any(matches(lock.key, o) for lock in mine)]
         keys = [lock.key for lock in chosen]
@@ -1708,6 +1772,10 @@ def checkin(
             # An object the database did not give sqlsc is out of the comparison too:
             # its work was neither read nor committed, so it stays checked out (#77).
             unread = sorted((k for k in state.unread if k in wanted), key=lambda k: k.sort_key)
+            # Ownership may have changed during the pull or catalog read.
+            current = owned()
+            if any(key not in current for key in keys):
+                fail(opts, "locks", "Checkout ownership changed. Review `sqlsc locks` before checking in.")
             sha, branch = _commit_changes(opts, state, changes, message, push, prepared_by=agents)
         # What was held back is not in git yet: it stays checked out, so nobody else
         # edits it while the conflict is sorted out. --no-commit releases on purpose.
@@ -1715,7 +1783,19 @@ def checkin(
         to_release = [k for k in keys if k not in keeping]
         released: list[ObjectKey] = []
         refused: list[Lock] = []
-        if to_release:
+        release_error = None
+        if to_release and sha:
+            # Git has already committed (and possibly pushed). Preserve that
+            # result if a concurrent Warehouse transaction aborts the release.
+            try:
+                released, refused = session.store.release(to_release, repo=session.repo, who=session.who)
+            except Exception as exc:
+                release_error = (
+                    f"Release not confirmed: {scrub_secrets(_first_error_line(exc))}. "
+                    "Do not repeat the completed check-in. Check `sqlsc locks` and use "
+                    "`sqlsc unlock <object>` only for committed objects still held."
+                )
+        elif to_release:
             released, refused = _guarded(
                 opts, lambda: session.store.release(to_release, repo=session.repo, who=session.who)
             )
@@ -1736,7 +1816,9 @@ def checkin(
         "not_checked_out": list(unknown),
         "warnings": state.warnings if state is not None else [],
     }
-    ok = not (unknown or held_back or conflicted or unread or refused)
+    if release_error:
+        payload["release_error"] = release_error
+    ok = not (unknown or held_back or conflicted or unread or refused or release_error)
     if opts.as_json:
         sys.stdout.write(json.dumps({"ok": ok, **payload}, indent=2) + "\n")
     else:
@@ -1775,6 +1857,8 @@ def checkin(
             console.print(f"[yellow]![/] {escape(name)} is not checked out by {escape(session.who)}.")
         if state is not None:
             _print_warnings(state.warnings)
+        if release_error:
+            console.print(f"[red]![/] {escape(release_error)}")
     if not ok:
         sys.exit(1)
 
@@ -2010,7 +2094,8 @@ def _guarded(opts: Opts, action: Any) -> Any:
 
 
 def _peek_locks(state: State, as_user: str | None) -> tuple[dict[ObjectKey, Lock], str, str | None]:
-    """Current checkouts for this repo, for status and commit. Never raises: the third
+    """Current checkouts for this repo, for status and commit. Duplicate rows raise
+    LockError on writes, even with --force. For ordinary read failures the third
     value is None when ownership was read (a lock table that does not exist yet reads
     as no checkouts), else why it could not be, also added to the warnings. Status
     shows the warning and goes on; commit must not treat unknown ownership as "nobody
@@ -2039,9 +2124,19 @@ def _peek_locks(state: State, as_user: str | None) -> tuple[dict[ObjectKey, Lock
         state.checkouts = _checkouts_failure(target.name, exc)
         _checkout_settings(state.checkouts, cfg, target)
         return {}, who, problem
+    try:
+        held = locks.unique_checkouts(rows)
+    except LockError as exc:
+        if not state.read_only:
+            raise
+        problem = scrub_secrets(str(exc))
+        state.warnings.append(problem)
+        state.checkouts = _checkouts_failure(target.name, exc)
+        _checkout_settings(state.checkouts, cfg, target)
+        return {}, who, problem
     state.checkouts = _checkouts(CHECKOUTS_OK, target.name)
     _checkout_settings(state.checkouts, cfg, target)
-    return {lock.key: lock for lock in rows}, who, None
+    return held, who, None
 
 
 # The `state` of status's `checkouts` object: why the checkouts are known, or are not.

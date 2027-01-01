@@ -513,6 +513,27 @@ set `locks: repo:`.
 A Fabric Lakehouse or Synapse serverless pool cannot hold the table, so those
 need `locks: target:`. The `sqlsc` schema is never scripted or compared.
 
+### Fabric Warehouse checkouts
+
+Upgrade all writers together, including add-ins that invoke sqlsc. Older
+versions bypass the protection. The first checkout or release needs permission
+to create and seed `sqlsc.LockGate`, even with an existing `sqlsc.ObjectLock`.
+Everyone needs SELECT and UPDATE on the gate. Initialize it with one writer
+before teammates resume work. If initialization was interrupted, have an
+administrator pause all writers and check `SELECT TurnNumber FROM sqlsc.LockGate`.
+Only if the table exists and is empty, run `INSERT INTO sqlsc.LockGate (TurnNumber) VALUES (0)`
+once. Verify exactly one row (0 or 1) before retrying.
+
+Warehouse uses [snapshot isolation](https://learn.microsoft.com/en-us/fabric/data-warehouse/transactions).
+Two inserts can both succeed. Each checkout or release therefore updates the
+same gate row inside its transaction. Overlapping changes may conflict even
+across different repos. Check `sqlsc locks` and retry only the lock operation.
+If check-in already committed, do not repeat it. Use `sqlsc unlock <object>`
+only for committed objects you still hold. Duplicate checkouts block `commit`
+(even with `--force`) and `checkin` before they write to Git. If
+older clients left duplicate rows, agree on ownership and have an administrator
+reconcile them before resuming; sqlsc refuses to guess which owner to keep.
+
 ### Upgrading the lock table
 
 This section is about lock tables in SQL Server, Azure SQL and a Fabric SQL
@@ -556,6 +577,10 @@ and a separate warning says so. An old trigger still stops the edit, but may sho
   If ownership changes before release, `checkin` leaves the new owner's checkout
   alone and exits 1. JSON lists those locks in `refused` alongside any successful
   `released` objects and the commit SHA, if any. Do not repeat a completed commit.
+- If a fast-forward changes the working database, checkout database or effective
+  `locks.repo`, or the new settings cannot be verified, `commit` (even `--force`)
+  and `checkin` stop. The pull remains in place. No checkout is released. Review
+  both configurations and confirm ownership with `sqlsc locks` before retrying.
 - Checking out the same object twice is fine; checking out someone else's fails
   with their name, when they took it and their note, and exits 1.
 - An agent working for you checks out as `<agent>:<you>` (coop-agent uses

@@ -30,7 +30,8 @@ from __future__ import annotations
 import getpass
 import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -102,6 +103,12 @@ CREATE TABLE sqlsc.ObjectLock
 
 
 CREATE_TABLE = create_table_sql(transactional=True)
+GATE_EXISTS = "SELECT CASE WHEN OBJECT_ID(N'sqlsc.LockGate') IS NULL THEN 0 ELSE 1 END"
+KEY_COUNT = (
+    "SELECT COUNT(*) FROM sqlsc.ObjectLock WHERE Repo = ? AND ObjectType = ? AND SchemaName = ? AND ObjectName = ?"
+)
+GATE_READ = "SELECT TurnNumber FROM sqlsc.LockGate"
+GATE_UPDATE = "UPDATE sqlsc.LockGate SET TurnNumber = 1 - TurnNumber"
 TABLE_EXISTS = "SELECT CASE WHEN OBJECT_ID(N'sqlsc.ObjectLock') IS NULL THEN 0 ELSE 1 END"
 LIST = (
     "SELECT Repo, ObjectType, SchemaName, ObjectName, LockedBy, LoginName, LockedAt, Note "
@@ -133,6 +140,18 @@ class Lock:
             "note": self.note,
             "repo": self.repo,
         }
+
+
+def unique_checkouts(rows: Sequence[Lock]) -> dict[ObjectKey, Lock]:
+    """One repo only. Never pick a winner by row order, even for identical owners."""
+    held: dict[ObjectKey, Lock] = {}
+    for lock in rows:
+        if lock.key in held:
+            raise LockError(
+                f"Duplicate checkouts for {lock.key.display}. Reconcile sqlsc.ObjectLock before continuing."
+            )
+        held[lock.key] = lock
+    return held
 
 
 class LockStore:
@@ -270,15 +289,15 @@ class LockStore:
         now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
         granted: list[ObjectKey] = []
         conflicts: list[Lock] = []
-        self._begin()
-        try:
+        with self._write_transaction():
             held = {lock.key: lock for lock in self._locked_for_update(repo)}
             cur = self.conn.cursor()
-            for key in keys:
+            for key in dict.fromkeys(keys):
                 current = held.get(key)
                 if current is not None and not owns(current.locked_by, who):
                     conflicts.append(current)
                     continue
+                self._check_key_count(repo, key, expected=int(current is not None))
                 if current is None:
                     cur.execute(
                         "INSERT INTO sqlsc.ObjectLock (Repo, ObjectType, SchemaName, ObjectName, LockedBy, LoginName,"
@@ -293,10 +312,6 @@ class LockStore:
                         note,
                     )
                 granted.append(key)
-            self._commit()
-        except Exception:
-            self._rollback()
-            raise
         return granted, conflicts
 
     def release(
@@ -307,8 +322,7 @@ class LockStore:
         refused: list[Lock] = []
         if not self.exists():
             return released, refused
-        self._begin()
-        try:
+        with self._write_transaction():
             cur = self.conn.cursor()
             for lock in self._locked_for_update(repo):
                 if keys is not None and lock.key not in keys:
@@ -319,6 +333,7 @@ class LockStore:
                 if not mine and not force:
                     refused.append(lock)
                     continue
+                self._check_key_count(repo, lock.key, expected=1)
                 cur.execute(
                     "DELETE FROM sqlsc.ObjectLock WHERE Repo = ? AND ObjectType = ? AND SchemaName = ? "
                     "AND ObjectName = ?",
@@ -328,11 +343,52 @@ class LockStore:
                     lock.key.name,
                 )
                 released.append(lock.key)
-            self._commit()
-        except Exception:
-            self._rollback()
-            raise
         return released, refused
+
+    def _check_key_count(self, repo: str, key: ObjectKey, *, expected: int) -> None:
+        # A case-insensitive Warehouse may match more rows than Python (Foo/foo).
+        # Use the DELETE predicate before inserting a new spelling or deleting.
+        if not self.transactional:
+            count = self.conn.cursor().execute(KEY_COUNT, repo, key.type, key.schema, key.name).fetchone()[0]
+            if count != expected:
+                raise LockError(f"Ambiguous Warehouse checkout for {key.display}. Check spelling and `sqlsc locks`.")
+
+    def _ensure_gate(self) -> None:
+        # Bootstrap outside the checkout transaction. A racing creator can fail
+        # and retry, but must never continue with an empty gate.
+        cur = self.conn.cursor()
+        if not cur.execute(GATE_EXISTS).fetchone()[0]:
+            cur.execute("CREATE TABLE sqlsc.LockGate (TurnNumber int NOT NULL)")
+            cur.execute("INSERT INTO sqlsc.LockGate (TurnNumber) VALUES (0)")
+
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        # Both paths use transactions. Warehouse snapshots don't protect gaps:
+        # make even two first inserts update the same existing row so only one
+        # overlapping snapshot can commit. Never choose a winner by client time.
+        if not self.transactional:
+            self._ensure_gate()
+        self._begin()
+        try:
+            if not self.transactional:
+                cur = self.conn.cursor()
+                rows = cur.execute(GATE_READ).fetchall()
+                if len(rows) != 1 or rows[0][0] not in (0, 1):
+                    raise LockError("Expected one row (0 or 1) in sqlsc.LockGate. Check its setup and retry.")
+                cur.execute(GATE_UPDATE)
+            yield
+            self._commit()
+        except Exception as exc:
+            # The driver may already have aborted the transaction. A secondary
+            # rollback failure must not hide the original conflict; the session
+            # closes this connection rather than reusing an uncertain transaction.
+            with suppress(Exception):
+                self._rollback()
+            if not self.transactional and re.search(r"\((24556|24706)\)", str(exc)):
+                raise LockError(
+                    "Concurrent Warehouse lock change. Check `sqlsc locks` and retry only the lock operation."
+                ) from exc
+            raise
 
     def _locked_for_update(self, repo: str) -> list[Lock]:
         # On SQL Server the hints hold the rows (and the gaps) until commit, so two
@@ -347,9 +403,13 @@ class LockStore:
             )
             .fetchall()
         )
-        return [
+        held = [
             Lock(r[0], ObjectKey(r[1], "" if r[1] == "schema" else r[2], r[3]), r[4], r[5], r[6], r[7]) for r in rows
         ]
+
+        if not self.transactional:
+            unique_checkouts(held)
+        return held
 
     def _begin(self) -> None:
         self.conn.autocommit = False
